@@ -1,0 +1,69 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>AudioRouter Sender</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    margin: 0; padding: 0; height: 100%;
+    background: #16151C; color: #F5F2F7;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  }
+  body {
+    display: flex; align-items: center; justify-content: center;
+  }
+  .card { text-align: center; padding: 24px; max-width: 320px; }
+  h1 { font-size: 19px; font-weight: 700; margin: 0 0 18px; }
+  .row { display: flex; align-items: center; justify-content: center; gap: 8px; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: #726C7E; transition: background 150ms ease-out; }
+  #state { font-weight: 600; font-size: 15px; }
+  #message { color: #A29DAF; font-size: 13px; margin-top: 8px; min-height: 16px; }
+  #receiver { font-size: 14px; margin-top: 14px; color: #6C8EF5; min-height: 18px; }
+  button {
+    margin-top: 26px; padding: 13px 30px; border-radius: 22px; border: none;
+    background: #6C8EF5; color: white; font-weight: 600; font-size: 15px;
+  }
+  button.stop { background: #2E1D26; color: #FF95A0; }
+  button:active { opacity: 0.85; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <h1>AudioRouter Sender</h1>
+    <div class="row"><span class="dot" id="dot"></span><span id="state">Idle</span></div>
+    <div id="message">Not started</div>
+    <div id="receiver"></div>
+    <button id="toggle">Start</button>
+  </div>
+  <script>
+    var dot = document.getElementById('dot');
+    var stateEl = document.getElementById('state');
+    var messageEl = document.getElementById('message');
+    var receiverEl = document.getElementById('receiver');
+    var button = document.getElementById('toggle');
+
+    var colors = {
+      idle: '#726C7E', searching: '#FBBF24', connected: '#4CD9A6',
+      streaming: '#4CD9A6', error: '#FF95A0'
+    };
+
+    window.updateStatus = function (payload) {
+      var state = payload.state || 'idle';
+      dot.style.background = colors[state] || '#726C7E';
+      stateEl.textContent = state.charAt(0).toUpperCase() + state.slice(1);
+      messageEl.textContent = payload.message || '';
+      receiverEl.textContent = payload.receiverName ? ('→ ' + payload.receiverName) : '';
+      var idle = (state === 'idle' || state === 'error');
+      button.textContent = idle ? 'Start' : 'Stop';
+      button.className = idle ? '' : 'stop';
+    };
+
+    button.addEventListener('click', function () {
+      window.webkit.messageHandlers.native.postMessage({ action: 'toggle' });
+    });
+  </script>
+</body>
+</html>

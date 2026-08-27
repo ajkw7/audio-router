@@ -1,0 +1,8 @@
+AudioRouter
+Copyright 2026 ajkw7
+
+This product includes software developed by ajkw7
+(https://github.com/ajkw7/audio-router).
+
+This project bundles miniaudio (public domain / MIT-0) and the Inter font
+(SIL Open Font License 1.1; see ui/fonts/Inter-OFL.txt).

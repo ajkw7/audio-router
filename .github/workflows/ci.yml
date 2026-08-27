@@ -1,0 +1,58 @@
+name: ci
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Windows x64 Build & Test
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Ensure Ninja is installed
+        run: |
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            choco install ninja -y
+          }
+
+      - name: Cache Cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.toml') }}
+
+      - name: Run Rust unit tests
+        run: cargo test
+
+      - name: Build AudioRouter (release)
+        run: cargo build --release
+
+      - name: Configure & build C++ tests (x64-release)
+        run: |
+          cmake --preset x64-release
+          cmake --build out/build/x64-release
+
+      - name: Run C++ unit tests
+        run: .\out\build\x64-release\bin\AudioRouterTests.exe
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AudioRouter-windows-x64
+          path: target/release/AudioRouter.exe
+          if-no-files-found: error

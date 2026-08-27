@@ -1,0 +1,123 @@
+name: release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        type: string
+      prerelease:
+        description: "Mark GitHub Release as pre-release"
+        required: false
+        default: false
+        type: boolean
+      publish_release:
+        description: "Create/update a GitHub Release with attached artifacts"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    name: Build Windows x64 + Installer
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Ensure Ninja is installed
+        run: |
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            choco install ninja -y
+          }
+
+      - name: Cache Cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.toml') }}
+
+      - name: Run Rust tests and build release
+        run: |
+          cargo test
+          cargo build --release
+
+      - name: Build and run C++ unit tests (x64-release)
+        run: |
+          cmake --preset x64-release
+          cmake --build out/build/x64-release
+          .\out\build\x64-release\bin\AudioRouterTests.exe
+
+      - name: Compile Inno Setup installer
+        run: |
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $iscc) {
+            foreach ($cand in @(
+              "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+              "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+            )) {
+              if (Test-Path $cand) { $iscc = $cand; break }
+            }
+          }
+          if (-not $iscc) {
+            choco install innosetup -y
+            $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          }
+          & $iscc "/DBuildDir=..\target\release" installer\AudioRouter.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC.exe failed with exit code $LASTEXITCODE" }
+
+      - name: Package release artifacts
+        run: |
+          New-Item -ItemType Directory -Force -Path release, release/portable | Out-Null
+          Copy-Item installer\Output\AudioRouterSetup.exe "release\AudioRouterSetup-${{ inputs.tag }}-x64.exe"
+          Copy-Item target\release\AudioRouter.exe release\portable\
+          Copy-Item README.md release\portable\
+          Copy-Item LICENSE release\portable\
+          Copy-Item NOTICE release\portable\
+          Compress-Archive -Path release\portable\* -DestinationPath "release\AudioRouter-${{ inputs.tag }}-windows-x64.zip"
+          Remove-Item -Recurse -Force release\portable
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AudioRouter-release
+          path: release/*
+          if-no-files-found: error
+
+  github-release:
+    name: GitHub Release
+    needs: build-windows
+    if: ${{ inputs.publish_release }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: AudioRouter-release
+          path: artifacts
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: artifacts
+        run: sha256sum * > SHA256SUMS.txt
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag }}
+          prerelease: ${{ inputs.prerelease }}
+          generate_release_notes: true
+          files: artifacts/*

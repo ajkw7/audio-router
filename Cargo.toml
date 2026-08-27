@@ -1,0 +1,17 @@
+[package]
+name = "audio-router"
+version = "1.0.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Low-latency LAN stereo audio mixer with an iced Rust UI and C++ audio core"
+
+[[bin]]
+name = "AudioRouter"
+path = "src/main.rs"
+
+[dependencies]
+iced = { version = "0.14", features = ["canvas", "tokio", "wgpu"] }
+cxx = "1.0"
+
+[build-dependencies]
+cxx-build = "1.0"

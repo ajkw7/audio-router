@@ -1,0 +1,73 @@
+# Build output
+out/
+build/
+target/
+[Bb]in/
+[Oo]bj/
+
+# CMake
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+CTestTestfile.cmake
+_deps/
+
+# Visual Studio
+.vs/
+*.sln
+*.slnx
+*.vcxproj.user
+*.vcxproj.filters
+*.suo
+*.user
+*.userosscache
+*.sap
+*.pdb
+*.ilk
+*.idb
+*.ipch
+*.aps
+*.ncb
+*.opensdf
+*.sdf
+*.VC.db
+*.VC.VC.opendb
+
+# VS Code (keep shared tasks/launch/settings if present, ignore local cache)
+.vscode/*
+!.vscode/tasks.json
+!.vscode/launch.json
+!.vscode/settings.json
+!.vscode/extensions.json
+
+# Compiled binaries
+*.exe
+*.dll
+*.lib
+*.exp
+*.obj
+*.o
+
+# Inno Setup output (compiled installer - *.exe above already covers it,
+# explicit here since it's a distinct kind of build artifact)
+installer/Output/
+
+# Xcode / Swift (ios-sender)
+xcuserdata/
+*.xcuserstate
+*.xcscmblueprint
+DerivedData/
+.build/
+*.moved-aside
+*.xccheckout
+*.xcresult
+
+# OS junk
+.DS_Store
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+
+# Misc
+*.log
+*.tlog
