@@ -172,20 +172,29 @@ pub fn bezier_midpoint(x1: f32, y1: f32, x2: f32, y2: f32) -> Point {
 pub fn hit_test_port(
     ports: &[GraphPort],
     world: Point,
-    filter_from: Option<PortKind>,
+    filter_from: Option<(PortKind, i32)>,
 ) -> Option<&GraphPort> {
     let max_dist_sq = PORT_HIT_RADIUS * PORT_HIT_RADIUS;
     let mut best: Option<(&GraphPort, f32)> = None;
     for p in ports {
-        if let Some(from) = filter_from {
-            if !compatible_ports(from, p.kind) {
+        if let Some((from_kind, from_id)) = filter_from {
+            if !compatible_ports(from_kind, p.kind) {
+                continue;
+            }
+            if from_id == p.id
+                && matches!(
+                    (from_kind, p.kind),
+                    (PortKind::ChannelOut, PortKind::ChannelIn)
+                        | (PortKind::ChannelIn, PortKind::ChannelOut)
+                )
+            {
                 continue;
             }
         }
         let dx = p.x - world.x;
         let dy = p.y - world.y;
         let d2 = dx * dx + dy * dy;
-        if d2 <= max_dist_sq && best.map_or(true, |(_, bd)| d2 < bd) {
+        if d2 <= max_dist_sq && best.is_none_or(|(_, bd)| d2 < bd) {
             best = Some((p, d2));
         }
     }
@@ -406,8 +415,24 @@ impl<'a> canvas::Program<GraphEvent> for GraphPatchbay<'a> {
                 Some(canvas::Action::request_redraw().and_capture())
             }
 
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) => {
+                if state.dragging.is_some() {
+                    state.dragging = None;
+                    return Some(canvas::Action::request_redraw().and_capture());
+                }
+                None
+            }
+
             Event::Mouse(mouse::Event::CursorMoved { .. }) => {
-                let sp = screen_pos?;
+                let sp = if state.dragging.is_some() {
+                    screen_pos.or_else(|| {
+                        cursor
+                            .position()
+                            .map(|p| Point::new(p.x - bounds.x, p.y - bounds.y))
+                    })?
+                } else {
+                    screen_pos?
+                };
                 let wp = to_world(sp);
                 match state.dragging.as_mut() {
                     Some(DragAction::Node {
@@ -461,7 +486,9 @@ impl<'a> canvas::Program<GraphEvent> for GraphPatchbay<'a> {
                 } = drag
                 {
                     let drop_world = screen_pos.map(to_world).unwrap_or(cursor_world);
-                    if let Some(target) = hit_test_port(self.ports, drop_world, Some(from_kind)) {
+                    if let Some(target) =
+                        hit_test_port(self.ports, drop_world, Some((from_kind, from_id)))
+                    {
                         return Some(
                             canvas::Action::publish(GraphEvent::ConnectPorts {
                                 from_kind,
@@ -546,20 +573,23 @@ impl<'a> canvas::Program<GraphEvent> for GraphPatchbay<'a> {
             theme::BG_WINDOW,
         );
 
-        // Dot grid (24px spacing)
+        // Dot grid (24px spacing), batched into a single path
         let step = 24.0;
         let ox = self.pan.x.rem_euclid(step);
         let oy = self.pan.y.rem_euclid(step);
         let dot_color = theme::BORDER_SUBTLE;
-        let mut gx = ox;
-        while gx < bounds.width {
-            let mut gy = oy;
-            while gy < bounds.height {
-                frame.fill_rectangle(Point::new(gx, gy), Size::new(1.5, 1.5), dot_color);
-                gy += step;
+        let dots = Path::new(|b| {
+            let mut gx = ox;
+            while gx < bounds.width {
+                let mut gy = oy;
+                while gy < bounds.height {
+                    b.rectangle(Point::new(gx, gy), Size::new(1.5, 1.5));
+                    gy += step;
+                }
+                gx += step;
             }
-            gx += step;
-        }
+        });
+        frame.fill(&dots, dot_color);
 
         let hover_world = state
             .hover_pos
@@ -584,7 +614,7 @@ impl<'a> canvas::Program<GraphEvent> for GraphPatchbay<'a> {
 
             let mid_w = bezier_midpoint(e.x1, e.y1, e.x2, e.y2);
             let mid_s = Point::new(mid_w.x + self.pan.x, mid_w.y + self.pan.y);
-            let hovered = hover_world.map_or(false, |hw| {
+            let hovered = hover_world.is_some_and(|hw| {
                 let dx = hw.x - mid_w.x;
                 let dy = hw.y - mid_w.y;
                 dx * dx + dy * dy <= 13.0 * 13.0
@@ -607,16 +637,16 @@ impl<'a> canvas::Program<GraphEvent> for GraphPatchbay<'a> {
         // 2. Active rubber-band wire
         let active_wire_from = if let Some(DragAction::Wire {
             from_kind,
+            from_id,
             from_world,
             cursor_world,
-            ..
         }) = &state.dragging
         {
             let p1 = Point::new(from_world.x + self.pan.x, from_world.y + self.pan.y);
             let p2 = Point::new(cursor_world.x + self.pan.x, cursor_world.y + self.pan.y);
             draw_bezier(&mut frame, p1, p2, theme::with_alpha(theme::ACCENT_BLUE, 0.28), 6.0);
             draw_bezier(&mut frame, p1, p2, theme::ACCENT_BLUE_HOVER, 2.2);
-            Some(*from_kind)
+            Some((*from_kind, *from_id))
         } else {
             None
         };
@@ -635,7 +665,7 @@ impl<'a> canvas::Program<GraphEvent> for GraphPatchbay<'a> {
             );
             frame.fill(&rect_path, theme::with_alpha(theme::BG_CARD, alpha));
 
-            let is_hovered = hover_world.map_or(false, |hw| {
+            let is_hovered = hover_world.is_some_and(|hw| {
                 Rectangle::new(Point::new(n.x, n.y), Size::new(NODE_WIDTH, NODE_HEIGHT))
                     .contains(hw)
             });
@@ -685,7 +715,7 @@ impl<'a> canvas::Program<GraphEvent> for GraphPatchbay<'a> {
 
             // Channel delete button
             if n.kind == NodeKind::Channel {
-                let del_hovered = hover_world.map_or(false, |hw| delete_rect(n).contains(hw));
+                let del_hovered = hover_world.is_some_and(|hw| delete_rect(n).contains(hw));
                 if del_hovered {
                     let dr = Path::rounded_rectangle(
                         Point::new(sx + NODE_WIDTH - 28.0, sy + 10.0),
@@ -803,7 +833,15 @@ impl<'a> canvas::Program<GraphEvent> for GraphPatchbay<'a> {
             // Ports
             let draw_port = |frame: &mut Frame, px: f32, py: f32, pkind: PortKind| {
                 let ps = Point::new(px + self.pan.x, py + self.pan.y);
-                let is_compat = active_wire_from.map_or(false, |fk| compatible_ports(fk, pkind));
+                let is_compat = active_wire_from.is_some_and(|(fk, fid)| {
+                    compatible_ports(fk, pkind)
+                        && !(fid == n.id
+                            && matches!(
+                                (fk, pkind),
+                                (PortKind::ChannelOut, PortKind::ChannelIn)
+                                    | (PortKind::ChannelIn, PortKind::ChannelOut)
+                            ))
+                });
                 if is_compat {
                     let halo = Path::circle(ps, PORT_RADIUS + 4.5);
                     frame.fill(&halo, theme::with_alpha(theme::ACCENT_BLUE, 0.25));
@@ -908,9 +946,30 @@ mod tests {
                 y: 100.0,
             },
         ];
-        let hit = hit_test_port(&ports, Point::new(102.0, 100.0), Some(PortKind::Input))
+        let hit = hit_test_port(&ports, Point::new(102.0, 100.0), Some((PortKind::Input, 1)))
             .expect("should match compatible ChannelIn within radius");
         assert_eq!(hit.kind, PortKind::ChannelIn);
+        assert_eq!(hit.id, 2);
+    }
+
+    #[test]
+    fn test_hit_test_port_rejects_self_channel() {
+        let ports = vec![
+            GraphPort {
+                kind: PortKind::ChannelIn,
+                id: 1,
+                x: 100.0,
+                y: 100.0,
+            },
+            GraphPort {
+                kind: PortKind::ChannelIn,
+                id: 2,
+                x: 112.0,
+                y: 100.0,
+            },
+        ];
+        let hit = hit_test_port(&ports, Point::new(101.0, 100.0), Some((PortKind::ChannelOut, 1)))
+            .expect("should skip self ChannelIn and match channel 2");
         assert_eq!(hit.id, 2);
     }
 

@@ -42,6 +42,7 @@ pub fn with_alpha(color: Color, alpha: f32) -> Color {
 
 pub fn source_badge_and_tint(kind: &str, device_type: &str) -> (&'static str, Color) {
     match kind {
+        "system" => ("SYS", ACCENT_BLUE),
         "app" => ("APP", TINT_APP),
         "network" => ("NET", TINT_NETWORK),
         _ => match device_type {

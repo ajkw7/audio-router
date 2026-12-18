@@ -1,6 +1,8 @@
 #define MINIAUDIO_IMPLEMENTATION
 #define MA_COINIT_VALUE 0x2
+#ifdef _MSC_VER
 #pragma warning(disable : 4005)
+#endif
 #include "audio_internal.h"
 
 #include <algorithm>
@@ -78,7 +80,7 @@ namespace audio {
 
 #ifdef _WIN32
         HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-        com_initialized_ = SUCCEEDED(hr) || hr == RPC_E_CHANGED_MODE;
+        com_initialized_ = SUCCEEDED(hr);
 #endif
         platform_watcher_ = CreatePlatformWatcher(&endpoints_changed_);
         return true;
@@ -86,6 +88,7 @@ namespace audio {
 
     void AudioEngine::Shutdown() {
         StopMixerThread();
+        SetBlockDirectAudio(false);
         DisableVirtualCable();
         StopNetworkServer();
 
@@ -185,14 +188,13 @@ namespace audio {
         std::shared_ptr<InputSource> input;
         {
             std::lock_guard<std::mutex> lock(state_mutex_);
-            id = next_input_id_;
+            id = next_input_id_++;
             input = std::make_shared<InputSource>(id, device, &context_, format_,
                 channel_count_, sample_rate_, this);
         }
         if (!input->Start()) return 0;
 
         std::lock_guard<std::mutex> lock(state_mutex_);
-        if (id >= next_input_id_) next_input_id_ = id + 1;
         inputs_.push_back(std::move(input));
         PublishRoutingSnapshotLocked();
         StartMixerThreadIfNeeded();
@@ -204,13 +206,12 @@ namespace audio {
         std::shared_ptr<AppInputSource> input;
         {
             std::lock_guard<std::mutex> lock(state_mutex_);
-            id = next_input_id_;
+            id = next_input_id_++;
             input = std::make_shared<AppInputSource>(id, app, channel_count_, sample_rate_, this);
         }
         if (!input->Start()) return 0;
 
         std::lock_guard<std::mutex> lock(state_mutex_);
-        if (id >= next_input_id_) next_input_id_ = id + 1;
         inputs_.push_back(std::move(input));
         PublishRoutingSnapshotLocked();
         StartMixerThreadIfNeeded();
@@ -366,7 +367,7 @@ namespace audio {
         return false;
     }
 
-    bool AudioEngine::WouldCreateChannelCycle(uint32_t source_channel_id, uint32_t target_channel_id) {
+    bool AudioEngine::WouldCreateChannelCycleLocked(uint32_t source_channel_id, uint32_t target_channel_id) const {
         if (source_channel_id == target_channel_id) return true;
         // Adding edge source -> target creates a cycle iff target can already reach source
         // (i.e., walking upstream from source via ChannelSourceIds reaches target).
@@ -377,7 +378,7 @@ namespace audio {
             stack.pop_back();
             if (current == target_channel_id) return true;
             if (!visited.insert(current).second) continue;
-            for (auto& c : channels_) {
+            for (const auto& c : channels_) {
                 if (c->Id() != current) continue;
                 for (uint32_t upstream_id : c->ChannelSourceIds()) {
                     stack.push_back(upstream_id);
@@ -385,6 +386,11 @@ namespace audio {
             }
         }
         return false;
+    }
+
+    bool AudioEngine::WouldCreateChannelCycle(uint32_t source_channel_id, uint32_t target_channel_id) {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        return WouldCreateChannelCycleLocked(source_channel_id, target_channel_id);
     }
 
     bool AudioEngine::AddChannelToChannel(uint32_t target_channel_id, uint32_t source_channel_id) {
@@ -399,7 +405,7 @@ namespace audio {
         }
         if (!target || !source) return false;
         if (target->HasChannelSource(source_channel_id)) return true;
-        if (WouldCreateChannelCycle(source_channel_id, target_channel_id)) return false;
+        if (WouldCreateChannelCycleLocked(source_channel_id, target_channel_id)) return false;
 
         target->AddChannelSource(source_channel_id);
         PublishRoutingSnapshotLocked();
@@ -497,14 +503,13 @@ namespace audio {
         std::shared_ptr<Output> output;
         {
             std::lock_guard<std::mutex> lock(state_mutex_);
-            id = next_output_id_;
+            id = next_output_id_++;
             output = std::make_shared<Output>(id, device, &context_, format_,
                 channel_count_, sample_rate_, this);
         }
         if (!output->Start()) return 0;
 
         std::lock_guard<std::mutex> lock(state_mutex_);
-        if (id >= next_output_id_) next_output_id_ = id + 1;
         if (channel_id != 0) {
             for (auto& c : channels_) {
                 if (c->Id() == channel_id) {
@@ -615,12 +620,12 @@ namespace audio {
             }
         }
         for (auto& app : app_inputs) {
-            if (app->IsDeviceLost() || (app->IsRunning() && !IsProcessAlive(app->Pid()))) {
+            if (app->IsDeviceLost() || !app->IsRunning() || !IsProcessAlive(app->Pid())) {
                 uint32_t new_pid = FindRunningPidByName(app->Name());
-                if (new_pid != 0 && new_pid != app->Pid() && app->RestartForPid(new_pid)) {
+                if (new_pid != 0 && (new_pid != app->Pid() || !app->IsRunning()) && app->RestartForPid(new_pid)) {
                     report.changed = true;
                     report.status_message = "Reattached app capture for \"" + app->Name() + "\".";
-                } else if (app->IsDeviceLost()) {
+                } else if (app->IsRunning() || app->IsDeviceLost()) {
                     app->Stop();
                     report.changed = true;
                     report.status_message = "App \"" + app->Name() + "\" closed.";
@@ -632,6 +637,8 @@ namespace audio {
         if (!need_device_scan) {
             return report;
         }
+
+        NotifySessionBlockerEndpointsChanged(session_blocker_);
 
         auto playback_devs = EnumeratePlaybackDevices();
         auto capture_devs = EnumerateCaptureDevices();
@@ -657,7 +664,10 @@ namespace audio {
                     if (d.name == out->Device().name) { match = &d; break; }
                 }
                 if (match) {
-                    out->UpdateDevice(*match);
+                    {
+                        std::lock_guard<std::mutex> lock(state_mutex_);
+                        out->UpdateDevice(*match);
+                    }
                     if (out->Start()) {
                         report.changed = true;
                         report.status_message = "Reconnected output \"" + out->Device().name + "\".";
@@ -671,6 +681,7 @@ namespace audio {
         }
 
         for (auto& d : playback_devs) {
+            if (IsVirtualCableDevice(d.name)) continue;
             if (!known_output_names.count(d.name)) {
                 if (CreateOutput(d, 0) != 0) {
                     report.changed = true;
@@ -688,7 +699,10 @@ namespace audio {
                     if (d.name == in->Name()) { match = &d; break; }
                 }
                 if (match) {
-                    in->UpdateDevice(*match);
+                    {
+                        std::lock_guard<std::mutex> lock(state_mutex_);
+                        in->UpdateDevice(*match);
+                    }
                     if (in->Start()) {
                         report.changed = true;
                         if (report.status_message.empty()) {

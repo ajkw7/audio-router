@@ -3,10 +3,15 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
+#include <mutex>
+#include <set>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 
 #ifdef _WIN32
@@ -273,46 +278,64 @@ namespace audio {
             return result;
         }
 
-        ComPtr<IMMDevice> device;
-        if (FAILED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, device.GetAddressOf()))) {
+        ComPtr<IMMDeviceCollection> collection;
+        if (FAILED(enumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, collection.GetAddressOf()))) {
             return result;
         }
 
-        ComPtr<IAudioSessionManager2> session_mgr;
-        if (FAILED(device->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr,
-            (void**)session_mgr.GetAddressOf()))) {
+        UINT dev_count = 0;
+        if (FAILED(collection->GetCount(&dev_count))) {
             return result;
         }
 
-        ComPtr<IAudioSessionEnumerator> session_enum;
-        if (FAILED(session_mgr->GetSessionEnumerator(session_enum.GetAddressOf()))) {
-            return result;
-        }
-
-        int count = 0;
-        session_enum->GetCount(&count);
-
+        const DWORD self_pid = GetCurrentProcessId();
         std::vector<uint32_t> seen_pids;
-        for (int i = 0; i < count; ++i) {
-            ComPtr<IAudioSessionControl> ctrl;
-            if (FAILED(session_enum->GetSession(i, ctrl.GetAddressOf()))) continue;
 
-            ComPtr<IAudioSessionControl2> ctrl2;
-            if (FAILED(ctrl.As(&ctrl2))) continue;
+        for (UINT d = 0; d < dev_count; ++d) {
+            ComPtr<IMMDevice> device;
+            if (FAILED(collection->Item(d, device.GetAddressOf()))) continue;
 
-            DWORD pid = 0;
-            if (FAILED(ctrl2->GetProcessId(&pid)) || pid == 0) continue;
-            if (std::find(seen_pids.begin(), seen_pids.end(), pid) != seen_pids.end()) continue;
+            ComPtr<IAudioSessionManager2> session_mgr;
+            if (FAILED(device->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr,
+                (void**)session_mgr.GetAddressOf()))) continue;
 
-            AudioSessionState state;
-            if (FAILED(ctrl2->GetState(&state)) || state == AudioSessionStateExpired) continue;
+            ComPtr<IAudioSessionEnumerator> session_enum;
+            if (FAILED(session_mgr->GetSessionEnumerator(session_enum.GetAddressOf()))) continue;
 
-            std::string name = ProcessNameForPid(pid);
-            if (name.empty()) continue;
+            int count = 0;
+            session_enum->GetCount(&count);
+            for (int i = 0; i < count; ++i) {
+                ComPtr<IAudioSessionControl> ctrl;
+                if (FAILED(session_enum->GetSession(i, ctrl.GetAddressOf()))) continue;
 
-            seen_pids.push_back(pid);
-            result.push_back({ pid, name });
+                ComPtr<IAudioSessionControl2> ctrl2;
+                if (FAILED(ctrl.As(&ctrl2))) continue;
+
+                DWORD pid = 0;
+                if (FAILED(ctrl2->GetProcessId(&pid)) || pid == 0 || pid == self_pid) continue;
+                if (std::find(seen_pids.begin(), seen_pids.end(), pid) != seen_pids.end()) continue;
+
+                AudioSessionState state;
+                if (FAILED(ctrl2->GetState(&state)) || state == AudioSessionStateExpired) continue;
+
+                std::string name = ProcessNameForPid(pid);
+                if (name.empty()) continue;
+
+                seen_pids.push_back(pid);
+                result.push_back({ pid, name });
+            }
         }
+
+        std::sort(result.begin(), result.end(), [](const AppInfo& a, const AppInfo& b) {
+            size_t len = std::min(a.name.size(), b.name.size());
+            for (size_t i = 0; i < len; ++i) {
+                unsigned char ca = static_cast<unsigned char>(std::tolower(static_cast<unsigned char>(a.name[i])));
+                unsigned char cb = static_cast<unsigned char>(std::tolower(static_cast<unsigned char>(b.name[i])));
+                if (ca != cb) return ca < cb;
+            }
+            if (a.name.size() != b.name.size()) return a.name.size() < b.name.size();
+            return a.pid < b.pid;
+        });
 #endif
         return result;
     }
@@ -361,7 +384,8 @@ namespace audio {
 
     static bool IsVirtualCableDeviceName(const std::string& name) {
         return name.find("VB-Audio Virtual Cable") != std::string::npos ||
-               name.find("CABLE Input") != std::string::npos;
+               name.find("CABLE Input") != std::string::npos ||
+               name.find("CABLE Output") != std::string::npos;
     }
 #elif defined(__APPLE__)
     static bool IsVirtualCableDeviceName(const std::string& name) {
@@ -429,6 +453,15 @@ namespace audio {
 #elif defined(__linux__)
         return true;
 #else
+        return false;
+#endif
+    }
+
+    bool AudioEngine::IsVirtualCableDevice(const std::string& name) {
+#if defined(_WIN32) || defined(__APPLE__)
+        return IsVirtualCableDeviceName(name);
+#else
+        (void)name;
         return false;
 #endif
     }
@@ -611,6 +644,349 @@ namespace audio {
         std::string cmd = std::string("open \"") + url + "\"";
         system(cmd.c_str());
 #endif
+    }
+
+    // -------------------------------------------------------------------------
+    // Router-Only Mode: Windows WASAPI Session Blocker
+    // -------------------------------------------------------------------------
+
+#ifdef _WIN32
+    namespace {
+        constexpr PROPERTYKEY kPkeyDeviceFriendlyName = {
+            { 0xa45c254e, 0xdf1c, 0x4efd, { 0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0 } },
+            14
+        };
+        constexpr GUID kBlockEventContext = {
+            0x7c4b3a91, 0x5d2e, 0x4f18, { 0x9a, 0x3b, 0x1c, 0x6e, 0x8f, 0x2a, 0x4d, 0x01 }
+        };
+
+        std::string GetDeviceFriendlyName(IMMDevice* device) {
+            if (!device) return {};
+            ComPtr<IPropertyStore> store;
+            if (FAILED(device->OpenPropertyStore(STGM_READ, store.GetAddressOf()))) {
+                return {};
+            }
+            PROPVARIANT pv;
+            PropVariantInit(&pv);
+            std::string name;
+            if (SUCCEEDED(store->GetValue(kPkeyDeviceFriendlyName, &pv))) {
+                if (pv.vt == VT_LPWSTR && pv.pwszVal) {
+                    name = WStringToUtf8(pv.pwszVal);
+                }
+                PropVariantClear(&pv);
+            }
+            return name;
+        }
+
+        class SessionNotificationClient : public IAudioSessionNotification {
+        public:
+            SessionNotificationClient(std::atomic<bool>* dirty_flag, std::mutex* cv_mutex,
+                std::condition_variable* cv)
+                : dirty_flag_(dirty_flag), cv_mutex_(cv_mutex), cv_(cv) {}
+
+            STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+                if (!ppv) return E_POINTER;
+                if (riid == __uuidof(IUnknown) || riid == __uuidof(IAudioSessionNotification)) {
+                    *ppv = static_cast<IAudioSessionNotification*>(this);
+                    AddRef();
+                    return S_OK;
+                }
+                *ppv = nullptr;
+                return E_NOINTERFACE;
+            }
+            STDMETHODIMP_(ULONG) AddRef() override { return InterlockedIncrement(&ref_); }
+            STDMETHODIMP_(ULONG) Release() override {
+                ULONG r = InterlockedDecrement(&ref_);
+                if (r == 0) delete this;
+                return r;
+            }
+
+            STDMETHODIMP OnSessionCreated(IAudioSessionControl*) override {
+                if (dirty_flag_) {
+                    dirty_flag_->store(true, std::memory_order_release);
+                }
+                if (cv_mutex_ && cv_) {
+                    std::lock_guard<std::mutex> lock(*cv_mutex_);
+                    cv_->notify_one();
+                }
+                return S_OK;
+            }
+
+        private:
+            volatile LONG ref_ = 1;
+            std::atomic<bool>* dirty_flag_;
+            std::mutex* cv_mutex_;
+            std::condition_variable* cv_;
+        };
+    }
+
+    struct AudioEngine::SessionBlockerImpl {
+        std::atomic<bool> running{ false };
+        std::atomic<bool> stop_requested{ false };
+        std::atomic<bool> resweep_sessions{ false };
+        std::atomic<bool> rebind_endpoints{ true };
+        std::atomic<uint32_t> blocked_count{ 0 };
+        std::mutex cv_mutex;
+        std::condition_variable cv;
+        std::thread worker_thread;
+    };
+
+    namespace {
+        void SessionBlockerThreadMain(AudioEngine::SessionBlockerImpl* impl) {
+            HRESULT hr_co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+            bool co_inited = SUCCEEDED(hr_co);
+
+            std::vector<std::pair<ComPtr<IAudioSessionManager2>, ComPtr<SessionNotificationClient>>> registered_managers;
+            std::set<std::pair<std::wstring, std::wstring>> muted_sessions;
+            const DWORD self_pid = GetCurrentProcessId();
+
+            auto unregister_all = [&]() {
+                for (auto& [mgr, client] : registered_managers) {
+                    if (mgr && client) {
+                        mgr->UnregisterSessionNotification(client.Get());
+                    }
+                }
+                registered_managers.clear();
+            };
+
+            auto sweep_and_block = [&](bool reregister_notifications) {
+                if (reregister_notifications) {
+                    unregister_all();
+                }
+
+                ComPtr<IMMDeviceEnumerator> enumerator;
+                if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                    __uuidof(IMMDeviceEnumerator), (void**)enumerator.GetAddressOf()))) {
+                    return;
+                }
+
+                ComPtr<IMMDeviceCollection> collection;
+                if (FAILED(enumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE,
+                    collection.GetAddressOf()))) {
+                    return;
+                }
+
+                UINT dev_count = 0;
+                if (FAILED(collection->GetCount(&dev_count))) {
+                    return;
+                }
+
+                uint32_t current_blocked = 0;
+                for (UINT d = 0; d < dev_count; ++d) {
+                    ComPtr<IMMDevice> device;
+                    if (FAILED(collection->Item(d, device.GetAddressOf()))) continue;
+
+                    std::string friendly = GetDeviceFriendlyName(device.Get());
+                    if (IsVirtualCableDeviceName(friendly)) continue;
+
+                    LPWSTR ep_id = nullptr;
+                    if (FAILED(device->GetId(&ep_id)) || !ep_id) continue;
+                    std::wstring ep_w(ep_id);
+                    CoTaskMemFree(ep_id);
+
+                    ComPtr<IAudioSessionManager2> mgr;
+                    if (FAILED(device->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL,
+                        nullptr, (void**)mgr.GetAddressOf()))) continue;
+
+                    if (reregister_notifications) {
+                        ComPtr<SessionNotificationClient> client;
+                        client.Attach(new SessionNotificationClient(
+                            &impl->resweep_sessions, &impl->cv_mutex, &impl->cv));
+                        if (SUCCEEDED(mgr->RegisterSessionNotification(client.Get()))) {
+                            registered_managers.emplace_back(mgr, client);
+                        }
+                    }
+
+                    ComPtr<IAudioSessionEnumerator> session_enum;
+                    if (FAILED(mgr->GetSessionEnumerator(session_enum.GetAddressOf()))) continue;
+
+                    int count = 0;
+                    session_enum->GetCount(&count);
+                    for (int i = 0; i < count; ++i) {
+                        ComPtr<IAudioSessionControl> ctrl;
+                        if (FAILED(session_enum->GetSession(i, ctrl.GetAddressOf()))) continue;
+
+                        ComPtr<IAudioSessionControl2> ctrl2;
+                        if (FAILED(ctrl.As(&ctrl2))) continue;
+
+                        AudioSessionState state;
+                        if (FAILED(ctrl2->GetState(&state)) || state == AudioSessionStateExpired) continue;
+
+                        DWORD pid = 0;
+                        if (FAILED(ctrl2->GetProcessId(&pid))) continue;
+                        if (pid == self_pid) continue;
+
+                        LPWSTR inst_id = nullptr;
+                        std::wstring inst_w;
+                        if (SUCCEEDED(ctrl2->GetSessionInstanceIdentifier(&inst_id)) && inst_id) {
+                            inst_w = inst_id;
+                            CoTaskMemFree(inst_id);
+                        } else {
+                            inst_w = L"pid:" + std::to_wstring(pid);
+                        }
+
+                        ComPtr<ISimpleAudioVolume> vol;
+                        if (FAILED(ctrl.As(&vol))) continue;
+
+                        BOOL is_muted = FALSE;
+                        if (FAILED(vol->GetMute(&is_muted))) continue;
+
+                        std::pair<std::wstring, std::wstring> key{ ep_w, inst_w };
+                        if (!is_muted) {
+                            if (SUCCEEDED(vol->SetMute(TRUE, &kBlockEventContext))) {
+                                muted_sessions.insert(key);
+                                ++current_blocked;
+                            }
+                        } else if (muted_sessions.count(key)) {
+                            ++current_blocked;
+                        }
+                    }
+                }
+
+                impl->blocked_count.store(current_blocked, std::memory_order_relaxed);
+            };
+
+            while (!impl->stop_requested.load(std::memory_order_acquire)) {
+                bool rebind = impl->rebind_endpoints.exchange(false, std::memory_order_acq_rel);
+                impl->resweep_sessions.store(false, std::memory_order_release);
+                sweep_and_block(rebind);
+
+                std::unique_lock<std::mutex> lock(impl->cv_mutex);
+                impl->cv.wait_for(lock, std::chrono::milliseconds(1000), [&] {
+                    return impl->stop_requested.load(std::memory_order_acquire) ||
+                           impl->resweep_sessions.load(std::memory_order_acquire) ||
+                           impl->rebind_endpoints.load(std::memory_order_acquire);
+                });
+            }
+
+            unregister_all();
+
+            if (!muted_sessions.empty()) {
+                ComPtr<IMMDeviceEnumerator> enumerator;
+                if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                    __uuidof(IMMDeviceEnumerator), (void**)enumerator.GetAddressOf()))) {
+                    ComPtr<IMMDeviceCollection> collection;
+                    if (SUCCEEDED(enumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE,
+                        collection.GetAddressOf()))) {
+                        UINT dev_count = 0;
+                        collection->GetCount(&dev_count);
+                        for (UINT d = 0; d < dev_count; ++d) {
+                            ComPtr<IMMDevice> device;
+                            if (FAILED(collection->Item(d, device.GetAddressOf()))) continue;
+                            LPWSTR ep_id = nullptr;
+                            if (FAILED(device->GetId(&ep_id)) || !ep_id) continue;
+                            std::wstring ep_w(ep_id);
+                            CoTaskMemFree(ep_id);
+
+                            ComPtr<IAudioSessionManager2> mgr;
+                            if (FAILED(device->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL,
+                                nullptr, (void**)mgr.GetAddressOf()))) continue;
+                            ComPtr<IAudioSessionEnumerator> session_enum;
+                            if (FAILED(mgr->GetSessionEnumerator(session_enum.GetAddressOf()))) continue;
+
+                            int count = 0;
+                            session_enum->GetCount(&count);
+                            for (int i = 0; i < count; ++i) {
+                                ComPtr<IAudioSessionControl> ctrl;
+                                if (FAILED(session_enum->GetSession(i, ctrl.GetAddressOf()))) continue;
+                                ComPtr<IAudioSessionControl2> ctrl2;
+                                if (FAILED(ctrl.As(&ctrl2))) continue;
+                                DWORD pid = 0;
+                                if (FAILED(ctrl2->GetProcessId(&pid))) continue;
+
+                                LPWSTR inst_id = nullptr;
+                                std::wstring inst_w;
+                                if (SUCCEEDED(ctrl2->GetSessionInstanceIdentifier(&inst_id)) && inst_id) {
+                                    inst_w = inst_id;
+                                    CoTaskMemFree(inst_id);
+                                } else {
+                                    inst_w = L"pid:" + std::to_wstring(pid);
+                                }
+
+                                if (muted_sessions.count({ ep_w, inst_w })) {
+                                    ComPtr<ISimpleAudioVolume> vol;
+                                    if (SUCCEEDED(ctrl.As(&vol))) {
+                                        vol->SetMute(FALSE, &kBlockEventContext);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                muted_sessions.clear();
+            }
+
+            impl->blocked_count.store(0, std::memory_order_relaxed);
+            if (co_inited) {
+                CoUninitialize();
+            }
+        }
+    }
+#else
+    struct AudioEngine::SessionBlockerImpl {
+        std::atomic<bool> running{ false };
+        std::atomic<uint32_t> blocked_count{ 0 };
+    };
+#endif
+
+    void NotifySessionBlockerEndpointsChanged(const std::shared_ptr<AudioEngine::SessionBlockerImpl>& blocker) {
+#ifdef _WIN32
+        if (!blocker || !blocker->running.load(std::memory_order_acquire)) return;
+        blocker->rebind_endpoints.store(true, std::memory_order_release);
+        std::lock_guard<std::mutex> lock(blocker->cv_mutex);
+        blocker->cv.notify_one();
+#else
+        (void)blocker;
+#endif
+    }
+
+    bool AudioEngine::SetBlockDirectAudio(bool enable) {
+#ifdef _WIN32
+        if (enable) {
+            if (session_blocker_ && session_blocker_->running.load(std::memory_order_acquire)) {
+                return true;
+            }
+            if (VirtualCableInstalled() && !VirtualCableActive()) {
+                if (EnableVirtualCable()) {
+                    vcable_auto_enabled_ = true;
+                }
+            }
+            auto blocker = std::make_shared<SessionBlockerImpl>();
+            blocker->running.store(true, std::memory_order_release);
+            SessionBlockerImpl* raw = blocker.get();
+            blocker->worker_thread = std::thread([raw]() { SessionBlockerThreadMain(raw); });
+            session_blocker_ = std::move(blocker);
+            return true;
+        } else {
+            if (session_blocker_) {
+                {
+                    std::lock_guard<std::mutex> lock(session_blocker_->cv_mutex);
+                    session_blocker_->stop_requested.store(true, std::memory_order_release);
+                    session_blocker_->running.store(false, std::memory_order_release);
+                }
+                session_blocker_->cv.notify_all();
+                if (session_blocker_->worker_thread.joinable()) {
+                    session_blocker_->worker_thread.join();
+                }
+                session_blocker_.reset();
+            }
+            if (vcable_auto_enabled_) {
+                vcable_auto_enabled_ = false;
+                DisableVirtualCable();
+            }
+            return true;
+        }
+#else
+        return !enable;
+#endif
+    }
+
+    bool AudioEngine::BlockDirectAudio() const {
+        return session_blocker_ && session_blocker_->running.load(std::memory_order_acquire);
+    }
+
+    uint32_t AudioEngine::BlockedSessionCount() const {
+        return session_blocker_ ? session_blocker_->blocked_count.load(std::memory_order_relaxed) : 0;
     }
 
 }

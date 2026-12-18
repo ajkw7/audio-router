@@ -108,6 +108,7 @@ namespace audio {
             ma_device_uninit(&capture_device_);
             device_initialized_ = false;
         }
+        device_lost_.store(false, std::memory_order_release);
         running_.store(false, std::memory_order_release);
     }
 
@@ -301,7 +302,8 @@ namespace audio {
     }
 
     void AppInputSource::CaptureThreadMain() {
-        CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        HRESULT hr_co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        bool co_inited = SUCCEEDED(hr_co);
         ScopedMmcssThread mmcss(L"Audio");
 
         std::vector<float> silence(kMixerTickFrames * channel_count_, 0.0f);
@@ -363,7 +365,9 @@ namespace audio {
             }
         }
 
-        CoUninitialize();
+        if (co_inited) {
+            CoUninitialize();
+        }
     }
 
     bool AppInputSource::Start() {
@@ -394,6 +398,7 @@ namespace audio {
             if (impl_->audio_client) impl_->audio_client->Stop();
             impl_.reset();
         }
+        device_lost_.store(false, std::memory_order_release);
         running_.store(false, std::memory_order_release);
     }
 
@@ -436,7 +441,7 @@ namespace audio {
 
     void NetworkInputSource::Stop() {
         if (!running_.load(std::memory_order_acquire)) return;
-        if (engine_) engine_->UnregisterNetworkInput(device_id_);
+        if (engine_) engine_->UnregisterNetworkInput(device_id_, this);
         running_.store(false, std::memory_order_release);
     }
 

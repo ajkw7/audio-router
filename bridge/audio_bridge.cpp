@@ -1,9 +1,12 @@
 #include "bridge/audio_bridge.h"
 #include "audio-router/src/ffi.rs.h"
 #include "config_store.h"
+#include "net_sockets.h"
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
+#include <cmath>
 #include <unordered_set>
 
 namespace bridge {
@@ -31,6 +34,13 @@ const char* InputKindTag(audio::InputKind k) {
     }
 }
 
+const char* DisplayKindTag(audio::InputKind k, const std::string& name) {
+    if (k == audio::InputKind::Physical && audio::AudioEngine::IsVirtualCableDevice(name)) {
+        return "system";
+    }
+    return InputKindTag(k);
+}
+
 const char* SendStateTag(net::NetworkSender::State state) {
     switch (state) {
     case net::NetworkSender::State::Searching: return "connecting";
@@ -49,7 +59,9 @@ const char* KindToConfigString(audio::InputKind k) {
 }
 
 uint32_t ClampPercent(float v) {
-    int pct = static_cast<int>(v * 100.0f + 0.5f);
+    if (!std::isfinite(v)) return 0;
+    float clamped = std::clamp(v, 0.0f, 1.0f);
+    int pct = static_cast<int>(clamped * 100.0f + 0.5f);
     if (pct < 0) return 0;
     if (pct > 100) return 100;
     return static_cast<uint32_t>(pct);
@@ -73,13 +85,13 @@ void AudioBackend::refresh_channel_tap(uint32_t channel_id) {
         engine_.ClearChannelTap(channel_id);
         return;
     }
-    std::vector<net::NetworkSender*> raws;
-    raws.reserve(it->second.size());
+    std::vector<std::shared_ptr<net::NetworkSender>> senders;
+    senders.reserve(it->second.size());
     for (auto& send : it->second) {
-        raws.push_back(send.sender.get());
+        if (send.sender) senders.push_back(send.sender);
     }
-    engine_.SetChannelTap(channel_id, [raws](const float* samples, uint32_t frames) {
-        for (net::NetworkSender* s : raws) {
+    engine_.SetChannelTap(channel_id, [senders](const float* samples, uint32_t frames) {
+        for (const auto& s : senders) {
             s->PushSamples(samples, frames);
         }
     });
@@ -121,12 +133,50 @@ std::string AudioBackend::next_channel_name() {
     for (const auto& ch : engine_.Channels()) {
         if (ch.name.rfind(kPrefix, 0) != 0) continue;
         const std::string suffix = ch.name.substr(kPrefix.size());
-        if (suffix.empty() || !std::all_of(suffix.begin(), suffix.end(), ::isdigit)) continue;
-        taken.insert(std::stoi(suffix));
+        if (suffix.empty()) continue;
+        int val = 0;
+        const char* begin = suffix.data();
+        const char* end = begin + suffix.size();
+        auto [ptr, ec] = std::from_chars(begin, end, val);
+        if (ec == std::errc{} && ptr == end && val > 0) {
+            taken.insert(val);
+        }
     }
     int n = 1;
     while (taken.count(n)) ++n;
     return kPrefix + std::to_string(n);
+}
+
+void AudioBackend::cleanup_unused_input(uint32_t input_id) {
+    if (input_id == 0) return;
+    for (const auto& ch : engine_.Channels()) {
+        if (std::find(ch.input_ids.begin(), ch.input_ids.end(), input_id) != ch.input_ids.end()) {
+            return;
+        }
+    }
+    engine_.RemoveInput(input_id);
+}
+
+bool AudioBackend::channel_has_vcable_and_app_overlap(uint32_t channel_id) {
+    std::vector<uint32_t> iids;
+    for (const auto& ch : engine_.Channels()) {
+        if (ch.id == channel_id) {
+            iids = ch.input_ids;
+            break;
+        }
+    }
+    if (iids.size() < 2) return false;
+    bool has_vcable = false;
+    bool has_app = false;
+    for (const auto& in : engine_.Inputs()) {
+        if (std::find(iids.begin(), iids.end(), in.id) == iids.end()) continue;
+        if (in.kind == audio::InputKind::Physical && audio::AudioEngine::IsVirtualCableDevice(in.name)) {
+            has_vcable = true;
+        } else if (in.kind == audio::InputKind::Application) {
+            has_app = true;
+        }
+    }
+    return has_vcable && has_app;
 }
 
 void AudioBackend::refresh_sources_cache() {
@@ -185,7 +235,11 @@ rust::Vec<ReceiverItem> AudioBackend::make_receiver_items(uint32_t channel_id) {
             for (const auto& s : sends_it->second) {
                 if (s.ip == r.ip && s.port == r.port) {
                     item.active = true;
-                    item.state = rust::String(SendStateTag(s.sender->GetStatus().state));
+                    auto st = s.sender->GetStatus();
+                    item.state = rust::String(SendStateTag(st.state));
+                    if (st.state == net::NetworkSender::State::Error) {
+                        item.error_message = rust::String(st.message);
+                    }
                     break;
                 }
             }
@@ -203,7 +257,11 @@ rust::Vec<ReceiverItem> AudioBackend::make_receiver_items(uint32_t channel_id) {
             item.ip = rust::String(s.ip);
             item.port = s.port;
             item.active = true;
-            item.state = rust::String(SendStateTag(s.sender->GetStatus().state));
+            auto st = s.sender->GetStatus();
+            item.state = rust::String(SendStateTag(st.state));
+            if (st.state == net::NetworkSender::State::Error) {
+                item.error_message = rust::String(st.message);
+            }
             options.push_back(std::move(item));
         }
     }
@@ -225,6 +283,7 @@ InitResult AudioBackend::init() {
 
     if (engine_.Outputs().empty()) {
         for (const auto& dev : engine_.EnumeratePlaybackDevices()) {
+            if (audio::AudioEngine::IsVirtualCableDevice(dev.name)) continue;
             engine_.CreateOutput(dev, 0);
         }
     }
@@ -316,7 +375,7 @@ InitResult AudioBackend::init() {
 
             for (const auto& st : sc.streams) {
                 std::string net_name = audio::AudioEngine::DefaultNetworkDeviceName();
-                auto sender = std::make_unique<net::NetworkSender>();
+                auto sender = std::make_shared<net::NetworkSender>();
                 std::string receiver_override = st.ip + ":" + std::to_string(st.port);
                 if (sender->StartExternal(net_name + " (" + sc.name + ")", receiver_override)) {
                     ChannelSend send;
@@ -340,6 +399,10 @@ InitResult AudioBackend::init() {
                     engine_.AddChannelToChannel(target_it->second, src_it->second);
                 }
             }
+        }
+
+        if (cfg.block_direct_audio) {
+            engine_.SetBlockDirectAudio(true);
         }
     }
 
@@ -390,35 +453,37 @@ VirtualCableInfo AudioBackend::vcable_state() {
 
     info.installed = installed;
     info.active = active;
-    info.title = rust::String("Route All System Audio");
+    info.title = rust::String("Router-Only Mode");
 
     if (!installed) {
-        std::string desc = "Capture every app's audio at once instead of adding them "
-            "one by one. Requires a free, one-time driver install";
+        std::string desc = "Block direct Windows audio so you never hear doubled sound. "
+            "Muting apps directly on speakers also silences Windows per-app capture, so capturing "
+            "local apps in Router-Only Mode requires a free, one-time silent virtual sink";
         if (has_driver_step) desc += std::string(" (") + driver + ")";
         desc += ".";
         info.description = rust::String(desc);
-        info.status_label = rust::String("Not installed");
+        info.status_label = rust::String("Driver not installed");
         info.primary_text = rust::String(
             has_driver_step ? std::string("Install ") + driver + " (opens browser)" : "Set up");
         info.show_recheck = has_driver_step;
     } else if (!active) {
         std::string desc = has_driver_step
-            ? std::string(driver) + " is installed. Turn on system-wide routing to send "
-              "all audio through AudioRouter."
-            : "Turn on system-wide routing to send all audio through AudioRouter - no "
-              "install needed on Linux.";
+            ? std::string(driver) + " is installed. Turn on Router-Only Mode to route all system "
+              "audio silently into " + driver + " and block direct audio on physical speakers."
+            : "Turn on Router-Only Mode to route all system audio through AudioRouter and block "
+              "direct audio on physical outputs.";
         info.description = rust::String(desc);
         info.status_label = rust::String("Ready");
-        info.primary_text = rust::String("Turn On System-Wide Routing");
+        info.primary_text = rust::String("Turn On Router-Only Mode");
         info.show_recheck = false;
     } else {
         std::string desc = has_driver_step
-            ? std::string("All system audio is now flowing through AudioRouter via ") + driver + "."
-            : "All system audio is now flowing through AudioRouter.";
+            ? std::string("All non-routed audio is blocked on physical outputs; local apps render "
+              "silently into ") + driver + " for capture via [APP] or CABLE Output."
+            : "All non-routed audio is blocked on physical outputs; local apps route through AudioRouter.";
         info.description = rust::String(desc);
         info.status_label = rust::String("Active");
-        info.primary_text = rust::String("Turn Off");
+        info.primary_text = rust::String("Turn Off Router-Only Mode");
         info.show_recheck = false;
     }
     return info;
@@ -436,6 +501,21 @@ VirtualCableInfo AudioBackend::vcable_primary_action() {
     return vcable_state();
 }
 
+ActionResult AudioBackend::toggle_block_direct_audio() {
+    bool want = !engine_.BlockDirectAudio();
+    if (!engine_.SetBlockDirectAudio(want)) {
+        return { false, false, rust::String("Router-only mode is only supported on Windows.") };
+    }
+    refresh_sources_cache();
+    if (want) {
+        if (engine_.VirtualCableActive()) {
+            return { true, true, rust::String("Router-only mode ON — system audio routed via VB-Cable and direct physical output blocked. Add [APP] sources or CABLE Output to a channel.") };
+        }
+        return { true, true, rust::String("Router-only mode ON (mics & LAN only) — local Windows apps are muted (install VB-Cable to capture local apps without doubling).") };
+    }
+    return { true, true, rust::String("Router-only mode OFF — restored direct Windows audio.") };
+}
+
 BackendSnapshot AudioBackend::snapshot() {
     BackendSnapshot snap{};
     refresh_sources_cache();
@@ -449,7 +529,7 @@ BackendSnapshot AudioBackend::snapshot() {
         input_by_id[in.id] = in;
         InputItem item{};
         item.id = in.id;
-        item.kind = rust::String(InputKindTag(in.kind));
+        item.kind = rust::String(DisplayKindTag(in.kind, in.name));
         item.device_type = rust::String(DeviceTypeTag(in.device_type));
         item.name = rust::String(in.name);
         item.volume = ClampPercent(in.volume);
@@ -468,7 +548,8 @@ BackendSnapshot AudioBackend::snapshot() {
         p.id = pid;
         p.kind = rust::String(
             cand.kind == SourceKind::Application ? "app" :
-            cand.kind == SourceKind::Network ? "network" : "physical");
+            cand.kind == SourceKind::Network ? "network" :
+            audio::AudioEngine::IsVirtualCableDevice(cand.display_name) ? "system" : "physical");
         p.device_type = rust::String(
             cand.kind == SourceKind::Physical ? DeviceTypeTag(cand.device.type) : "unknown");
         p.name = rust::String(cand.display_name);
@@ -501,10 +582,12 @@ BackendSnapshot AudioBackend::snapshot() {
             ci.input_id = iid;
             auto it = input_by_id.find(iid);
             if (it != input_by_id.end()) {
-                ci.kind = rust::String(InputKindTag(it->second.kind));
+                ci.kind = rust::String(DisplayKindTag(it->second.kind, it->second.name));
+                ci.device_type = rust::String(DeviceTypeTag(it->second.device_type));
                 ci.name = rust::String(it->second.name);
             } else {
                 ci.kind = rust::String("physical");
+                ci.device_type = rust::String("unknown");
                 ci.name = rust::String("(removed)");
             }
             ci.volume = ClampPercent(engine_.ChannelInputVolume(ch.id, iid));
@@ -523,7 +606,8 @@ BackendSnapshot AudioBackend::snapshot() {
             opt.index = static_cast<uint32_t>(cands.size());
             opt.kind = rust::String(
                 cand.kind == SourceKind::Application ? "app" :
-                cand.kind == SourceKind::Network ? "network" : "physical");
+                cand.kind == SourceKind::Network ? "network" :
+                audio::AudioEngine::IsVirtualCableDevice(cand.display_name) ? "system" : "physical");
             opt.name = rust::String(cand.display_name);
             item.available_sources.push_back(std::move(opt));
             cands.push_back(cand);
@@ -588,6 +672,8 @@ BackendSnapshot AudioBackend::snapshot() {
 
     snap.network_latency_ms = engine_.NetworkLatencyMs();
     snap.network_running = engine_.NetworkServerRunning();
+    snap.block_direct_audio = engine_.BlockDirectAudio();
+    snap.blocked_session_count = engine_.BlockedSessionCount();
     snap.vcable = vcable_state();
     return snap;
 }
@@ -637,6 +723,7 @@ PollResult AudioBackend::poll_tick(bool poll_devices_and_receivers) {
     for (const auto& in : engine_.Inputs()) {
         res.input_peaks.push_back({ in.id, in.peak_level });
     }
+    res.blocked_session_count = engine_.BlockedSessionCount();
 
     return res;
 }
@@ -651,7 +738,17 @@ ActionResult AudioBackend::add_channel() {
 }
 
 ActionResult AudioBackend::remove_channel(uint32_t channel_id) {
+    std::vector<uint32_t> old_inputs;
+    for (const auto& ch : engine_.Channels()) {
+        if (ch.id == channel_id) {
+            old_inputs = ch.input_ids;
+            break;
+        }
+    }
     engine_.RemoveChannel(channel_id);
+    for (uint32_t iid : old_inputs) {
+        cleanup_unused_input(iid);
+    }
     auto it = channel_senders_.find(channel_id);
     if (it != channel_senders_.end()) {
         for (auto& send : it->second) {
@@ -685,6 +782,13 @@ ActionResult AudioBackend::add_input_to_channel(uint32_t channel_id, uint32_t so
     }
     if (input_id != 0) {
         engine_.AddInputToChannel(channel_id, input_id);
+        if (channel_has_vcable_and_app_overlap(channel_id)) {
+            return {
+                true,
+                true,
+                rust::String("Added \"" + cand.display_name + "\" — note: VB-Cable already includes all Windows apps; remove either CABLE Output or individual [APP] inputs to avoid doubling.")
+            };
+        }
         return { true, true, rust::String("Added \"" + cand.display_name + "\" to the mix.") };
     }
     return {
@@ -698,8 +802,53 @@ ActionResult AudioBackend::capture_all_sources(uint32_t channel_id) {
     auto it = channel_candidates_.find(channel_id);
     if (it == channel_candidates_.end()) return { false, false, rust::String("") };
 
+    auto is_vcable_cand = [](const SourceCandidate& c) {
+        return c.kind == SourceKind::Physical && audio::AudioEngine::IsVirtualCableDevice(c.display_name);
+    };
+
+    bool has_non_vcable_cand = false;
+    bool has_app_cand = false;
+    for (const auto& cand : it->second) {
+        if (!is_vcable_cand(cand)) has_non_vcable_cand = true;
+        if (cand.kind == SourceKind::Application) has_app_cand = true;
+    }
+
+    bool channel_has_app = false;
+    std::vector<uint32_t> existing_vcable_ids;
+    std::vector<uint32_t> ch_input_ids;
+    for (const auto& ch : engine_.Channels()) {
+        if (ch.id == channel_id) {
+            ch_input_ids = ch.input_ids;
+            break;
+        }
+    }
+    for (const auto& in : engine_.Inputs()) {
+        if (std::find(ch_input_ids.begin(), ch_input_ids.end(), in.id) == ch_input_ids.end()) continue;
+        if (in.kind == audio::InputKind::Application) channel_has_app = true;
+        if (in.kind == audio::InputKind::Physical && audio::AudioEngine::IsVirtualCableDevice(in.name)) {
+            existing_vcable_ids.push_back(in.id);
+        }
+    }
+
+    const bool skip_vcable = has_non_vcable_cand || channel_has_app;
+    bool skipped_vcable = false;
+    bool detached_vcable = false;
+
+    if (has_app_cand && !existing_vcable_ids.empty()) {
+        for (uint32_t vcid : existing_vcable_ids) {
+            if (engine_.RemoveInputFromChannel(channel_id, vcid)) {
+                cleanup_unused_input(vcid);
+                detached_vcable = true;
+            }
+        }
+    }
+
     int added = 0;
     for (const auto& cand : it->second) {
+        if (skip_vcable && is_vcable_cand(cand)) {
+            skipped_vcable = true;
+            continue;
+        }
         auto inputs = engine_.Inputs();
         uint32_t input_id = find_existing_input_id(cand, inputs);
         if (input_id == 0) input_id = start_capture(cand);
@@ -709,17 +858,26 @@ ActionResult AudioBackend::capture_all_sources(uint32_t channel_id) {
         }
     }
     if (added > 0) {
-        return {
-            true,
-            true,
-            rust::String("Added " + std::to_string(added) + " source" + (added == 1 ? "" : "s") + " to the mix.")
-        };
+        std::string msg = "Added " + std::to_string(added) + " source" + (added == 1 ? "" : "s") + " to the mix";
+        if (detached_vcable) {
+            msg += " (replaced CABLE Output with individual app sources to avoid doubling)";
+        } else if (skipped_vcable) {
+            msg += " (skipped VB-Cable system mix to avoid doubling)";
+        }
+        msg += ".";
+        return { true, true, rust::String(msg) };
+    }
+    if (skipped_vcable) {
+        return { false, false, rust::String("Skipped VB-Cable system mix because this channel already captures individual apps.") };
     }
     return { false, false, rust::String("Couldn't capture any of the available sources.") };
 }
 
 ActionResult AudioBackend::remove_input_from_channel(uint32_t channel_id, uint32_t input_id) {
     bool ok = engine_.RemoveInputFromChannel(channel_id, input_id);
+    if (ok) {
+        cleanup_unused_input(input_id);
+    }
     return { ok, ok, rust::String("") };
 }
 
@@ -798,12 +956,16 @@ ActionResult AudioBackend::toggle_input_mute(uint32_t input_id) {
 }
 
 ActionResult AudioBackend::rescan_devices() {
+    engine_.MarkTopologyDirty();
+    auto dev_report = engine_.PollDeviceChanges();
+
     std::unordered_set<std::string> existing_output_names;
     for (const auto& out : engine_.Outputs()) {
         existing_output_names.insert(out.device_name);
     }
     int added = 0;
     for (const auto& dev : engine_.EnumeratePlaybackDevices()) {
+        if (audio::AudioEngine::IsVirtualCableDevice(dev.name)) continue;
         if (existing_output_names.count(dev.name)) continue;
         if (engine_.CreateOutput(dev, 0) != 0) ++added;
     }
@@ -811,7 +973,10 @@ ActionResult AudioBackend::rescan_devices() {
     if (added > 0) {
         return { true, true, rust::String("Rescanned devices — found " + std::to_string(added) + " new output(s).") };
     }
-    return { true, false, rust::String("Rescanned audio devices.") };
+    if (dev_report.changed && !dev_report.status_message.empty()) {
+        return { true, true, rust::String(dev_report.status_message) };
+    }
+    return { true, dev_report.changed, rust::String("Rescanned audio devices.") };
 }
 
 void AudioBackend::set_network_latency_ms(uint32_t ms) {
@@ -820,6 +985,11 @@ void AudioBackend::set_network_latency_ms(uint32_t ms) {
 
 ActionResult AudioBackend::channel_stream_start(uint32_t channel_id, rust::Str ip, uint16_t port) {
     std::string ip_str = ToStdString(ip);
+    in_addr addr{};
+    if (port == 0 || inet_pton(AF_INET, ip_str.c_str(), &addr) != 1) {
+        return { false, false, rust::String("Invalid receiver address \"" + ip_str + ":" + std::to_string(port) + "\".") };
+    }
+
     auto& sends = channel_senders_[channel_id];
     for (const auto& s : sends) {
         if (s.ip == ip_str && s.port == port) {
@@ -843,7 +1013,7 @@ ActionResult AudioBackend::channel_stream_start(uint32_t channel_id, rust::Str i
     }
 
     std::string name = audio::AudioEngine::DefaultNetworkDeviceName();
-    auto sender = std::make_unique<net::NetworkSender>();
+    auto sender = std::make_shared<net::NetworkSender>();
     std::string receiver_override = ip_str + ":" + std::to_string(port);
     if (sender->StartExternal(name + " (" + channel_name + ")", receiver_override)) {
         ChannelSend send;
@@ -872,7 +1042,7 @@ ActionResult AudioBackend::channel_stream_stop(uint32_t channel_id, rust::Str ip
     });
     if (send_it == sends.end()) return { false, false, rust::String("") };
 
-    std::unique_ptr<net::NetworkSender> removed = std::move(send_it->sender);
+    std::shared_ptr<net::NetworkSender> removed = std::move(send_it->sender);
     sends.erase(send_it);
     refresh_channel_tap(channel_id);
     if (removed) removed->Stop();
@@ -887,15 +1057,23 @@ ActionResult AudioBackend::graph_connect_ports(
 
     if (fk == "input" && tk == "channel-in") {
         uint32_t input_id = resolve_input_id(from_id);
-        if (input_id != 0 && engine_.AddInputToChannel(static_cast<uint32_t>(to_id), input_id)) {
-            return { true, true, rust::String("") };
+        uint32_t cid = static_cast<uint32_t>(to_id);
+        if (input_id != 0 && engine_.AddInputToChannel(cid, input_id)) {
+            std::string msg = channel_has_vcable_and_app_overlap(cid)
+                ? "Note: VB-Cable already includes all Windows apps; remove either CABLE Output or individual [APP] inputs to avoid doubling."
+                : "";
+            return { true, true, rust::String(msg) };
         }
         return { false, false, rust::String("Couldn't capture that source — it may already be in use.") };
     }
     if (fk == "channel-in" && tk == "input") {
         uint32_t input_id = resolve_input_id(to_id);
-        if (input_id != 0 && engine_.AddInputToChannel(static_cast<uint32_t>(from_id), input_id)) {
-            return { true, true, rust::String("") };
+        uint32_t cid = static_cast<uint32_t>(from_id);
+        if (input_id != 0 && engine_.AddInputToChannel(cid, input_id)) {
+            std::string msg = channel_has_vcable_and_app_overlap(cid)
+                ? "Note: VB-Cable already includes all Windows apps; remove either CABLE Output or individual [APP] inputs to avoid doubling."
+                : "";
+            return { true, true, rust::String(msg) };
         }
         return { false, false, rust::String("Couldn't capture that source — it may already be in use.") };
     }
@@ -925,7 +1103,10 @@ ActionResult AudioBackend::graph_connect_ports(
 ActionResult AudioBackend::graph_disconnect(rust::Str remove_kind, uint32_t a, uint32_t b) {
     std::string rk = ToStdString(remove_kind);
     bool ok = false;
-    if (rk == "input-channel") ok = engine_.RemoveInputFromChannel(b, a);
+    if (rk == "input-channel") {
+        ok = engine_.RemoveInputFromChannel(b, a);
+        if (ok) cleanup_unused_input(a);
+    }
     else if (rk == "channel-output") ok = engine_.RemoveOutputChannel(b, a);
     else if (rk == "channel-channel") ok = engine_.RemoveChannelFromChannel(b, a);
     return { ok, ok, rust::String("") };
@@ -937,6 +1118,7 @@ void AudioBackend::save_config(rust::Str view_mode, rust::Slice<const GraphPosit
     config::AppConfig cfg;
     cfg.network_latency_ms = engine_.NetworkLatencyMs();
     cfg.view_mode = ToStdString(view_mode);
+    cfg.block_direct_audio = engine_.BlockDirectAudio();
 
     auto inputs = engine_.Inputs();
     auto channels = engine_.Channels();

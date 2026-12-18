@@ -1,6 +1,8 @@
 #include "config_store.h"
 
+#include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -171,7 +173,7 @@ namespace config {
                 const char* start = s_.c_str() + pos_;
                 char* end = nullptr;
                 double val = std::strtod(start, &end);
-                if (end == start) return false;
+                if (end == start || !std::isfinite(val)) return false;
                 pos_ = (size_t)(end - s_.c_str());
                 out.data = val;
                 return true;
@@ -252,6 +254,21 @@ namespace config {
             os << '"';
         }
 
+        std::filesystem::path PathFromUtf8(const std::string& utf8) {
+            std::u8string u8(utf8.begin(), utf8.end());
+            return std::filesystem::path(u8);
+        }
+
+        std::string PathToUtf8(const std::filesystem::path& p) {
+            std::u8string u8 = p.u8string();
+            return std::string(u8.begin(), u8.end());
+        }
+
+        float ClampVolume(double v) {
+            if (!std::isfinite(v)) return 1.0f;
+            return static_cast<float>(std::clamp(v, 0.0, 1.0));
+        }
+
     }
 
     std::string DefaultConfigPath() {
@@ -271,7 +288,7 @@ namespace config {
                 dir = std::filesystem::current_path();
             }
         }
-        return (dir / L"config.json").string();
+        return PathToUtf8(dir / L"config.json");
 #elif defined(__APPLE__)
         const char* home = std::getenv("HOME");
         std::filesystem::path dir = home
@@ -295,6 +312,7 @@ namespace config {
         os << "{\n";
         os << "  \"network_latency_ms\": " << cfg.network_latency_ms << ",\n";
         os << "  \"view_mode\": "; WriteJsonString(os, cfg.view_mode); os << ",\n";
+        os << "  \"block_direct_audio\": " << (cfg.block_direct_audio ? "true" : "false") << ",\n";
 
         os << "  \"outputs\": [\n";
         for (size_t i = 0; i < cfg.outputs.size(); ++i) {
@@ -391,13 +409,16 @@ namespace config {
             std::string m = v->AsString("cards");
             parsed.view_mode = (m == "graph") ? "graph" : "cards";
         }
+        if (auto* v = root.Get("block_direct_audio"); v && v->IsBool()) {
+            parsed.block_direct_audio = v->AsBool(false);
+        }
 
         if (auto* arr = root.Get("outputs"); arr && arr->IsArray()) {
             for (const auto& item : *arr->AsArray()) {
                 if (!item.IsObject()) continue;
                 SavedOutput o;
                 if (auto* n = item.Get("device_name")) o.device_name = n->AsString();
-                if (auto* vol = item.Get("volume")) o.volume = (float)vol->AsNumber(1.0);
+                if (auto* vol = item.Get("volume")) o.volume = ClampVolume(vol->AsNumber(1.0));
                 if (auto* m = item.Get("muted")) o.muted = m->AsBool(false);
                 if (!o.device_name.empty()) parsed.outputs.push_back(std::move(o));
             }
@@ -409,7 +430,7 @@ namespace config {
                 SavedInput in;
                 if (auto* k = item.Get("kind")) in.kind = k->AsString();
                 if (auto* n = item.Get("name")) in.name = n->AsString();
-                if (auto* vol = item.Get("volume")) in.volume = (float)vol->AsNumber(1.0);
+                if (auto* vol = item.Get("volume")) in.volume = ClampVolume(vol->AsNumber(1.0));
                 if (auto* m = item.Get("muted")) in.muted = m->AsBool(false);
                 if (!in.name.empty() && !in.kind.empty()) parsed.inputs.push_back(std::move(in));
             }
@@ -421,7 +442,7 @@ namespace config {
                 SavedChannel ch;
                 if (auto* n = item.Get("name")) ch.name = n->AsString();
                 if (ch.name.empty()) continue;
-                if (auto* vol = item.Get("volume")) ch.volume = (float)vol->AsNumber(1.0);
+                if (auto* vol = item.Get("volume")) ch.volume = ClampVolume(vol->AsNumber(1.0));
                 if (auto* m = item.Get("muted")) ch.muted = m->AsBool(false);
 
                 if (auto* ins = item.Get("inputs"); ins && ins->IsArray()) {
@@ -430,7 +451,7 @@ namespace config {
                         SavedChannelInput ci;
                         if (auto* k = ci_val.Get("kind")) ci.kind = k->AsString();
                         if (auto* n = ci_val.Get("name")) ci.name = n->AsString();
-                        if (auto* v = ci_val.Get("volume")) ci.volume = (float)v->AsNumber(1.0);
+                        if (auto* v = ci_val.Get("volume")) ci.volume = ClampVolume(v->AsNumber(1.0));
                         if (auto* mu = ci_val.Get("muted")) ci.muted = mu->AsBool(false);
                         if (!ci.name.empty() && !ci.kind.empty()) ch.inputs.push_back(std::move(ci));
                     }
@@ -451,7 +472,12 @@ namespace config {
                         SavedStream st;
                         if (auto* tn = st_val.Get("target_name")) st.target_name = tn->AsString();
                         if (auto* ip = st_val.Get("ip")) st.ip = ip->AsString();
-                        if (auto* p = st_val.Get("port")) st.port = (uint16_t)p->AsNumber(47991);
+                        if (auto* p = st_val.Get("port")) {
+                            double port_num = p->AsNumber(47991.0);
+                            if (std::isfinite(port_num) && port_num >= 1.0 && port_num <= 65535.0) {
+                                st.port = static_cast<uint16_t>(port_num);
+                            }
+                        }
                         if (!st.ip.empty()) ch.streams.push_back(std::move(st));
                     }
                 }
@@ -463,8 +489,14 @@ namespace config {
             for (const auto& [key, val] : *gp->AsObject()) {
                 if (!val.IsObject()) continue;
                 SavedGraphPos pos;
-                if (auto* x = val.Get("x")) pos.x = (float)x->AsNumber(0.0);
-                if (auto* y = val.Get("y")) pos.y = (float)y->AsNumber(0.0);
+                if (auto* x = val.Get("x")) {
+                    double xv = x->AsNumber(0.0);
+                    if (std::isfinite(xv)) pos.x = (float)xv;
+                }
+                if (auto* y = val.Get("y")) {
+                    double yv = y->AsNumber(0.0);
+                    if (std::isfinite(yv)) pos.y = (float)yv;
+                }
                 parsed.graph_positions[key] = pos;
             }
         }
@@ -476,7 +508,7 @@ namespace config {
     bool SaveConfigToFile(const std::string& path, const AppConfig& cfg) {
         if (path.empty()) return false;
         std::error_code ec;
-        std::filesystem::path target(path);
+        std::filesystem::path target = PathFromUtf8(path);
         if (target.has_parent_path()) {
             std::filesystem::create_directories(target.parent_path(), ec);
             if (ec) return false;
@@ -506,7 +538,7 @@ namespace config {
 
     bool LoadConfigFromFile(const std::string& path, AppConfig* out) {
         if (path.empty() || !out) return false;
-        std::ifstream ifs(path, std::ios::binary);
+        std::ifstream ifs(PathFromUtf8(path), std::ios::binary);
         if (!ifs) return false;
         std::ostringstream ss;
         ss << ifs.rdbuf();

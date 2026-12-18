@@ -40,6 +40,7 @@ pub mod ffi {
     pub struct ChannelInputItem {
         pub input_id: u32,
         pub kind: String,
+        pub device_type: String,
         pub name: String,
         pub volume: u32,
         pub muted: bool,
@@ -65,6 +66,7 @@ pub mod ffi {
         pub port: u16,
         pub active: bool,
         pub state: String, // "idle" | "connecting" | "streaming" | "error"
+        pub error_message: String,
     }
 
     #[derive(Debug, Clone)]
@@ -115,6 +117,8 @@ pub mod ffi {
         pub outputs: Vec<OutputItem>,
         pub network_latency_ms: u32,
         pub network_running: bool,
+        pub block_direct_audio: bool,
+        pub blocked_session_count: u32,
         pub vcable: VirtualCableInfo,
     }
 
@@ -132,6 +136,7 @@ pub mod ffi {
         pub topology_changed: bool,
         pub sender_states_changed: bool,
         pub receivers_changed: bool,
+        pub blocked_session_count: u32,
         pub status_message: String,
     }
 
@@ -218,6 +223,7 @@ pub mod ffi {
 
         fn vcable_primary_action(self: Pin<&mut AudioBackend>) -> VirtualCableInfo;
         fn vcable_state(self: Pin<&mut AudioBackend>) -> VirtualCableInfo;
+        fn toggle_block_direct_audio(self: Pin<&mut AudioBackend>) -> ActionResult;
 
         fn channel_stream_start(
             self: Pin<&mut AudioBackend>,

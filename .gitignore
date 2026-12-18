@@ -4,6 +4,7 @@ build/
 target/
 [Bb]in/
 [Oo]bj/
+**/*.rs.bk
 
 # CMake
 CMakeFiles/
@@ -11,6 +12,11 @@ CMakeCache.txt
 cmake_install.cmake
 CTestTestfile.cmake
 _deps/
+compile_commands.json
+CMakeUserPresets.json
+install_manifest.txt
+.ninja_log
+.ninja_deps
 
 # Visual Studio
 .vs/
@@ -71,3 +77,9 @@ Desktop.ini
 # Misc
 *.log
 *.tlog
+
+# Editors / Env
+.idea/
+*.swp
+.env
+.env.local

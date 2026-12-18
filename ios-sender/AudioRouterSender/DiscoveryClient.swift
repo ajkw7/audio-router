@@ -3,6 +3,7 @@ import Network
 
 final class DiscoveryClient {
     private var listener: NWListener?
+    private let stateLock = NSLock()
     private var activeConnections: [NWConnection] = []
     private var found = false
 
@@ -10,7 +11,9 @@ final class DiscoveryClient {
 
     func start() {
         stop()
+        stateLock.lock()
         found = false
+        stateLock.unlock()
 
         let params = NWParameters.udp
         params.allowLocalEndpointReuse = true
@@ -31,12 +34,17 @@ final class DiscoveryClient {
     func stop() {
         listener?.cancel()
         listener = nil
-        activeConnections.forEach { $0.cancel() }
+        stateLock.lock()
+        let conns = activeConnections
         activeConnections.removeAll()
+        stateLock.unlock()
+        conns.forEach { $0.cancel() }
     }
 
     private func handle(_ connection: NWConnection) {
+        stateLock.lock()
         activeConnections.append(connection)
+        stateLock.unlock()
         connection.start(queue: .global(qos: .userInitiated))
         receiveNext(on: connection)
     }
@@ -45,15 +53,19 @@ final class DiscoveryClient {
         connection.receiveMessage { [weak self] data, _, _, error in
             guard let self = self else { return }
 
-            if let data = data, !self.found, let announce = WireProtocol.parseAnnounce(data) {
+            self.stateLock.lock()
+            let alreadyFound = self.found
+            if !alreadyFound, let data = data, let announce = WireProtocol.parseAnnounce(data) {
                 self.found = true
+                self.stateLock.unlock()
                 let ip = Self.remoteIP(of: connection) ?? ""
                 self.onFound?(ip, announce.audioPort, announce.receiverName)
                 self.stop()
                 return
             }
+            self.stateLock.unlock()
 
-            if error == nil, !self.found {
+            if error == nil, !alreadyFound {
                 self.receiveNext(on: connection)
             }
         }

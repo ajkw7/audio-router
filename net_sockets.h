@@ -3,7 +3,9 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#ifdef _MSC_VER
 #pragma comment(lib, "ws2_32.lib")
+#endif
 #else
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -13,6 +15,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace net {
 
@@ -105,6 +108,48 @@ namespace net {
         addr.sin_addr.s_addr = INADDR_BROADCAST;
         addr.sin_port = htons(port);
         return addr;
+    }
+
+    inline std::vector<sockaddr_in> BroadcastAddresses(SocketHandle s, uint16_t port) {
+        std::vector<sockaddr_in> addrs;
+#ifdef _WIN32
+        INTERFACE_INFO ifaces[64]{};
+        DWORD bytes = 0;
+        if (s != kInvalidSocket &&
+            WSAIoctl(s, SIO_GET_INTERFACE_LIST, nullptr, 0,
+                ifaces, sizeof(ifaces), &bytes, nullptr, nullptr) == 0) {
+            DWORD count = bytes / sizeof(INTERFACE_INFO);
+            for (DWORD i = 0; i < count; ++i) {
+                const u_long flags = ifaces[i].iiFlags;
+                if (!(flags & IFF_UP) || (flags & IFF_LOOPBACK) || !(flags & IFF_BROADCAST)) continue;
+                if (ifaces[i].iiAddress.AddressIn.sin_family != AF_INET) continue;
+                uint32_t ip = ifaces[i].iiAddress.AddressIn.sin_addr.s_addr;
+                uint32_t mask = ifaces[i].iiNetmask.AddressIn.sin_addr.s_addr;
+                uint32_t bcast = ip | ~mask;
+                bool dup = false;
+                for (const auto& existing : addrs) {
+                    if (existing.sin_addr.s_addr == bcast) { dup = true; break; }
+                }
+                if (!dup) {
+                    sockaddr_in a{};
+                    a.sin_family = AF_INET;
+                    a.sin_addr.s_addr = bcast;
+                    a.sin_port = htons(port);
+                    addrs.push_back(a);
+                }
+            }
+        }
+#else
+        (void)s;
+#endif
+        bool has_global = false;
+        for (const auto& existing : addrs) {
+            if (existing.sin_addr.s_addr == INADDR_BROADCAST) { has_global = true; break; }
+        }
+        if (!has_global) {
+            addrs.push_back(BroadcastAddress(port));
+        }
+        return addrs;
     }
 
     inline std::string LocalDeviceName(const char* fallback = "AudioRouter") {

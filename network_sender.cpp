@@ -17,6 +17,7 @@
 #pragma GCC diagnostic pop
 #endif
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -52,6 +53,7 @@ namespace net {
         ma_pcm_rb send_rb{};
         bool send_rb_initialized = false;
         std::binary_semaphore wake_sem{ 0 };
+        std::atomic<bool> sem_signaled{ false };
 
         std::atomic<bool> send_ready{ false };
 
@@ -74,6 +76,23 @@ namespace net {
             impl->status.state = state;
             impl->status.message = message;
             if (!receiver_name.empty()) impl->status.receiver_name = receiver_name;
+        }
+
+        void SignalWake(NetworkSender::Impl* impl) {
+            if (!impl->sem_signaled.exchange(true, std::memory_order_acq_rel)) {
+                impl->wake_sem.release();
+            }
+        }
+
+        uint16_t ParsePortStrict(const std::string& s) {
+            if (s.empty()) return 0;
+            for (unsigned char c : s) {
+                if (c < '0' || c > '9') return 0;
+            }
+            char* end = nullptr;
+            long val = std::strtol(s.c_str(), &end, 10);
+            if (!end || *end != '\0' || val < 1 || val > 65535) return 0;
+            return static_cast<uint16_t>(val);
         }
 
         bool DiscoverReceiver(std::atomic<bool>& cancel_flag, std::chrono::steady_clock::time_point deadline,
@@ -130,6 +149,7 @@ namespace net {
 
         bool SetupSendSocket(NetworkSender::Impl* impl, const std::string& receiver_ip, uint16_t receiver_port,
             const std::string& display_name) {
+            if (receiver_port == 0) return false;
             impl->send_socket = CreateUdpSocket();
             if (impl->send_socket == kInvalidSocket) return false;
             impl->dest = sockaddr_in{};
@@ -160,7 +180,7 @@ namespace net {
                 auto colon = receiver_override.find(':');
                 receiver_ip = colon == std::string::npos ? receiver_override : receiver_override.substr(0, colon);
                 receiver_port = colon == std::string::npos ? kAudioPort
-                    : (uint16_t)std::atoi(receiver_override.c_str() + colon + 1);
+                    : ParsePortStrict(receiver_override.substr(colon + 1));
                 receiver_name = receiver_ip;
             } else {
                 AnnouncePacket ann;
@@ -218,7 +238,9 @@ namespace net {
                     }
                 }
                 if (!sent_any) {
-                    (void)impl->wake_sem.try_acquire_for(std::chrono::milliseconds(10));
+                    if (impl->wake_sem.try_acquire_for(std::chrono::milliseconds(10))) {
+                        impl->sem_signaled.store(false, std::memory_order_seq_cst);
+                    }
                 }
             }
         }
@@ -246,6 +268,9 @@ namespace net {
 
     bool NetworkSender::StartExternal(const std::string& display_name, const std::string& receiver_override) {
         if (impl_->running.load()) return true;
+        if (impl_->worker_thread.joinable()) impl_->worker_thread.join();
+        while (impl_->wake_sem.try_acquire()) {}
+        impl_->sem_signaled.store(false, std::memory_order_relaxed);
 
         impl_->stop_requested = false;
         impl_->running = true;
@@ -277,7 +302,7 @@ namespace net {
             src += (size_t)chunk * bytes_per_frame;
             remaining -= chunk;
         }
-        impl_->wake_sem.release();
+        SignalWake(impl_.get());
     }
 
     void NetworkSender::Stop() {
@@ -285,7 +310,7 @@ namespace net {
 
         impl_->send_ready.store(false, std::memory_order_release);
         impl_->stop_requested.store(true, std::memory_order_release);
-        impl_->wake_sem.release();
+        SignalWake(impl_.get());
         if (impl_->worker_thread.joinable()) impl_->worker_thread.join();
 
         CloseSocket(impl_->send_socket);
@@ -307,6 +332,7 @@ namespace net {
 
     struct ReceiverScanner::Impl {
         std::atomic<bool> running{ false };
+        bool wsa_initialized = false;
         std::thread thread;
         SocketHandle sock = kInvalidSocket;
         uint32_t own_instance_id = 0;
@@ -356,14 +382,25 @@ namespace net {
 
     void ReceiverScanner::Start(uint32_t own_instance_id) {
         if (impl_->running.load()) return;
+        if (impl_->thread.joinable()) impl_->thread.join();
+        if (!impl_->wsa_initialized) {
+            if (!InitSockets()) return;
+            impl_->wsa_initialized = true;
+        }
         impl_->own_instance_id = own_instance_id;
 
         impl_->sock = CreateUdpSocket();
-        if (impl_->sock == kInvalidSocket) return;
+        if (impl_->sock == kInvalidSocket) {
+            ShutdownSockets();
+            impl_->wsa_initialized = false;
+            return;
+        }
         (void)SetReuseAddr(impl_->sock);
         if (!BindSocket(impl_->sock, kDiscoveryPort) || !SetReceiveTimeout(impl_->sock, 500)) {
             CloseSocket(impl_->sock);
             impl_->sock = kInvalidSocket;
+            ShutdownSockets();
+            impl_->wsa_initialized = false;
             return;
         }
 
@@ -373,11 +410,15 @@ namespace net {
     }
 
     void ReceiverScanner::Stop() {
-        if (!impl_->running.load() && !impl_->thread.joinable()) return;
+        if (!impl_->running.load() && !impl_->thread.joinable() && !impl_->wsa_initialized) return;
         impl_->running = false;
         if (impl_->thread.joinable()) impl_->thread.join();
         CloseSocket(impl_->sock);
         impl_->sock = kInvalidSocket;
+        if (impl_->wsa_initialized) {
+            ShutdownSockets();
+            impl_->wsa_initialized = false;
+        }
     }
 
     std::vector<ReceiverInfo> ReceiverScanner::Receivers() {
@@ -392,6 +433,11 @@ namespace net {
                 ++it;
             }
         }
+        std::sort(out.begin(), out.end(), [](const ReceiverInfo& a, const ReceiverInfo& b) {
+            if (a.name != b.name) return a.name < b.name;
+            if (a.ip != b.ip) return a.ip < b.ip;
+            return a.port < b.port;
+        });
         return out;
     }
 
