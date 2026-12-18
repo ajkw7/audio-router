@@ -1,5 +1,6 @@
 #pragma once
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -183,7 +184,8 @@ namespace net {
             if (h.format == kAudioFormatS16LE) {
                 uint8_t* dst = &out_buf[kHeaderSize];
                 for (size_t i = 0; i < sample_count; ++i) {
-                    float s = std::clamp(samples[i], -1.0f, 1.0f);
+                    float raw = std::isfinite(samples[i]) ? samples[i] : 0.0f;
+                    float s = std::clamp(raw, -1.0f, 1.0f);
                     int32_t q = static_cast<int32_t>(s * 32767.0f + (s >= 0.0f ? 0.5f : -0.5f));
                     q = std::clamp(q, -32768, 32767);
                     detail::WriteS16LE(dst + i * 2, static_cast<int16_t>(q));
@@ -242,7 +244,8 @@ namespace net {
             }
         } else {
             for (size_t i = 0; i < sample_count; ++i) {
-                out_samples[i] = detail::ReadF32LE(src + i * 4);
+                float s = detail::ReadF32LE(src + i * 4);
+                out_samples[i] = std::isfinite(s) ? s : 0.0f;
             }
         }
 

@@ -82,7 +82,8 @@ enum WireProtocol {
 
         if format == audioFormatS16LE {
             for i in 0..<sampleCount {
-                let clamped = max(-1.0, min(1.0, samples[offset + i]))
+                let raw = samples[offset + i].isFinite ? samples[offset + i] : 0.0
+                let clamped = max(-1.0, min(1.0, raw))
                 let scaled = Int32(clamped * 32767.0 + (clamped >= 0.0 ? 0.5 : -0.5))
                 let q = Int16(max(-32768, min(32767, scaled)))
                 var le = q.littleEndian

@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <iostream>
+#include <limits>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -350,6 +351,7 @@ namespace {
         config::AppConfig cfg;
         cfg.network_latency_ms = 45;
         cfg.view_mode = "graph";
+        cfg.block_direct_audio = true;
         cfg.outputs.push_back({ "Speakers (Realtek \"HD\" Audio)", 0.85f, false });
         cfg.inputs.push_back({ "app", "firefox.exe", 0.7f, true });
         config::SavedChannel ch;
@@ -370,6 +372,7 @@ namespace {
         EXPECT_TRUE(config::LoadConfigFromFile(tmp.string(), &loaded));
         EXPECT_TRUE(loaded.network_latency_ms == 45);
         EXPECT_TRUE(loaded.view_mode == "graph");
+        EXPECT_TRUE(loaded.block_direct_audio == true);
         EXPECT_TRUE(loaded.outputs.size() == 1 && loaded.outputs[0].device_name == cfg.outputs[0].device_name);
         EXPECT_TRUE(loaded.inputs.size() == 1 && loaded.inputs[0].muted == true);
         EXPECT_TRUE(loaded.channels.size() == 1 && loaded.channels[0].name == cfg.channels[0].name);
@@ -384,6 +387,191 @@ namespace {
         config::AppConfig bad;
         EXPECT_TRUE(!config::ParseConfigJson("{broken json", &bad));
         EXPECT_TRUE(!config::ParseConfigJson("[]", &bad));
+
+        // Non-finite numbers in JSON must be rejected; out-of-range volumes clamped
+        EXPECT_TRUE(!config::ParseConfigJson("{\"network_latency_ms\": 1e500}", &bad));
+        config::AppConfig clamped;
+        EXPECT_TRUE(config::ParseConfigJson(
+            "{\"outputs\":[{\"device_name\":\"Spk\",\"volume\":2.5,\"muted\":false}],"
+            "\"inputs\":[{\"kind\":\"physical\",\"name\":\"Mic\",\"volume\":-0.5,\"muted\":false}]}",
+            &clamped));
+        EXPECT_TRUE(clamped.outputs.size() == 1 && clamped.outputs[0].volume <= 1.0f);
+        EXPECT_TRUE(clamped.inputs.size() == 1 && clamped.inputs[0].volume >= 0.0f);
+        EXPECT_TRUE(clamped.block_direct_audio == false);
+
+        // UTF-8 non-ASCII config path round-trip
+        std::filesystem::path u8_tmp = std::filesystem::temp_directory_path() / L"audio_router_cfg_\u00e9\u65e5.json";
+        std::u8string u8s = u8_tmp.u8string();
+        std::string u8_path(u8s.begin(), u8s.end());
+        EXPECT_TRUE(config::SaveConfigToFile(u8_path, cfg));
+        config::AppConfig u8_loaded;
+        EXPECT_TRUE(config::LoadConfigFromFile(u8_path, &u8_loaded));
+        EXPECT_TRUE(u8_loaded.network_latency_ms == 45);
+        std::filesystem::remove(u8_tmp, ec);
+    }
+
+    // -------------------------------------------------------------------------
+    // 7. Regression Tests: NaN Sanitization & NetworkSender Restart
+    // -------------------------------------------------------------------------
+    void TestRegressionEdgeCases() {
+        std::cout << "Running TestRegressionEdgeCases...\n";
+
+        // NaN/Inf in S16LE encode & F32 decode must be sanitized to 0.0f
+        std::vector<float> nan_samples(4 * 2, std::numeric_limits<float>::quiet_NaN());
+        nan_samples[0] = std::numeric_limits<float>::infinity();
+        nan_samples[1] = -std::numeric_limits<float>::infinity();
+        net::AudioPacketHeader h;
+        h.format = net::kAudioFormatS16LE;
+        h.channels = 2;
+        h.sample_rate = 48000;
+        h.frame_count = 4;
+        uint8_t wire[net::kMaxPacketBytes]{};
+        size_t wire_len = 0;
+        EXPECT_TRUE(net::EncodeAudioPacketInto(wire, sizeof(wire), h, nan_samples.data(), &wire_len));
+        std::vector<float> dec(4 * 2, 1.0f);
+        size_t dec_count = 0;
+        EXPECT_TRUE(net::DecodeAudioPacket(wire, wire_len, &h, dec.data(), dec.size(), &dec_count));
+        for (float s : dec) EXPECT_TRUE(std::isfinite(s) && std::fabs(s) < 1e-4f);
+
+        h.format = net::kAudioFormatF32;
+        EXPECT_TRUE(net::EncodeAudioPacketInto(wire, sizeof(wire), h, nan_samples.data(), &wire_len));
+        EXPECT_TRUE(net::DecodeAudioPacket(wire, wire_len, &h, dec.data(), dec.size(), &dec_count));
+        for (float s : dec) EXPECT_TRUE(std::isfinite(s) && s == 0.0f);
+
+        // NetworkSender restart after early exit (port 0) must not std::terminate
+        net::NetworkSender sender;
+        EXPECT_TRUE(sender.StartExternal("FailPort0", "127.0.0.1:0"));
+        for (int i = 0; i < 30; ++i) {
+            if (!sender.IsRunning()) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        EXPECT_TRUE(sender.StartExternal("RestartOk", "127.0.0.1:48999"));
+        sender.Stop();
+
+        // Standalone ReceiverScanner Start/Stop
+        net::ReceiverScanner scanner;
+        scanner.Start(12345);
+        scanner.Stop();
+
+        // Tight-loop PushSamples contention test on NetworkSender (binary_semaphore wake)
+        net::NetworkSender burst_sender;
+        EXPECT_TRUE(burst_sender.StartExternal("BurstTest", "127.0.0.1:48998"));
+        for (int i = 0; i < 50; ++i) {
+            if (burst_sender.GetStatus().state == net::NetworkSender::State::Streaming) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        EXPECT_TRUE(burst_sender.GetStatus().state == net::NetworkSender::State::Streaming);
+        std::vector<float> burst_pcm(240 * 2, 0.1f);
+        for (int i = 0; i < 100; ++i) {
+            burst_sender.PushSamples(burst_pcm.data(), 240);
+        }
+        burst_sender.Stop();
+        EXPECT_TRUE(burst_sender.StartExternal("BurstRestart", "127.0.0.1:48997"));
+        burst_sender.Stop();
+
+        // Invalid port overrides must transition NetworkSender to State::Error
+        for (const char* bad_target : { "127.0.0.1:99999", "127.0.0.1:abc", "127.0.0.1:" }) {
+            net::NetworkSender bad_sender;
+            EXPECT_TRUE(bad_sender.StartExternal("BadPort", bad_target));
+            for (int i = 0; i < 50; ++i) {
+                if (bad_sender.GetStatus().state == net::NetworkSender::State::Error) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            EXPECT_TRUE(bad_sender.GetStatus().state == net::NetworkSender::State::Error);
+            bad_sender.Stop();
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 8. Gain Ramping, Soft Limiter, and NaN Sanitization in Mixer
+    // -------------------------------------------------------------------------
+    void TestGainRampingSoftLimiterAndNanSanitization() {
+        std::cout << "Running TestGainRampingSoftLimiterAndNanSanitization...\n";
+        audio::AudioEngine engine;
+        engine.SetAutoStartMixerThread(false);
+        EXPECT_TRUE(engine.Init());
+
+        uint32_t in1 = engine.AddSyntheticInput("Tone1");
+        uint32_t in2 = engine.AddSyntheticInput("Tone2");
+        uint32_t ch = engine.CreateChannel("LimMix");
+        EXPECT_TRUE(engine.AddInputToChannel(ch, in1));
+        EXPECT_TRUE(engine.AddInputToChannel(ch, in2));
+
+        std::vector<float> tapped;
+        EXPECT_TRUE(engine.SetChannelTap(ch, [&](const float* samples, uint32_t frames) {
+            tapped.assign(samples, samples + (size_t)frames * 2);
+        }));
+
+        // 1. Linear 1:1 below 0.90 (0.40 + 0.40 = 0.80)
+        std::vector<float> b1(240 * 2, 0.40f);
+        std::vector<float> b2(240 * 2, 0.40f);
+        for (int i = 0; i < 6; ++i) {
+            engine.PushSyntheticAudio(in1, b1.data(), 240);
+            engine.PushSyntheticAudio(in2, b2.data(), 240);
+        }
+        engine.ProcessMixerTickForTest(240);
+        EXPECT_TRUE(tapped.size() == 240 * 2);
+        EXPECT_TRUE(std::fabs(tapped.back() - 0.80f) < 0.01f);
+
+        // 2. Soft limiter above 0.90: 0.80 + 0.80 = 1.60 -> smoothly bounded in (0.90, 1.0)
+        std::fill(b1.begin(), b1.end(), 0.80f);
+        std::fill(b2.begin(), b2.end(), 0.80f);
+        for (int i = 0; i < 8; ++i) {
+            engine.PushSyntheticAudio(in1, b1.data(), 240);
+            engine.PushSyntheticAudio(in2, b2.data(), 240);
+            engine.ProcessMixerTickForTest(240);
+        }
+        float limited = tapped.back();
+        EXPECT_TRUE(limited > 0.90f && limited < 1.0f);
+
+        // 3. Muting channel mid-stream ramps smoothly across the tick (first > last == 0)
+        engine.PushSyntheticAudio(in1, b1.data(), 240);
+        engine.PushSyntheticAudio(in2, b2.data(), 240);
+        engine.SetChannelMuted(ch, true);
+        engine.ProcessMixerTickForTest(240);
+        EXPECT_TRUE(tapped.front() > 0.50f);
+        EXPECT_TRUE(std::fabs(tapped.back()) < 1e-5f);
+
+        // 4. NaN / +/-Inf sanitization in PushSyntheticAudio
+        engine.SetChannelMuted(ch, false);
+        std::vector<float> nan_buf(240 * 2, std::numeric_limits<float>::quiet_NaN());
+        nan_buf[0] = std::numeric_limits<float>::infinity();
+        nan_buf[1] = -std::numeric_limits<float>::infinity();
+        for (int i = 0; i < 6; ++i) {
+            engine.PushSyntheticAudio(in1, nan_buf.data(), 240);
+            engine.PushSyntheticAudio(in2, nan_buf.data(), 240);
+            engine.ProcessMixerTickForTest(240);
+        }
+        for (float s : tapped) {
+            EXPECT_TRUE(std::isfinite(s) && std::fabs(s) < 1e-5f);
+        }
+        for (const auto& cs : engine.Channels()) {
+            if (cs.id == ch) EXPECT_TRUE(std::isfinite(cs.peak_level));
+        }
+
+        engine.Shutdown();
+    }
+
+    // -------------------------------------------------------------------------
+    // 9. Router-Only Mode (Direct Audio Blocker) Lifecycle
+    // -------------------------------------------------------------------------
+    void TestBlockDirectAudioLifecycle() {
+        std::cout << "Running TestBlockDirectAudioLifecycle...\n";
+        audio::AudioEngine engine;
+        engine.SetAutoStartMixerThread(false);
+        EXPECT_TRUE(engine.Init());
+        EXPECT_TRUE(!engine.BlockDirectAudio());
+
+#ifdef _WIN32
+        EXPECT_TRUE(engine.SetBlockDirectAudio(true));
+        EXPECT_TRUE(engine.BlockDirectAudio());
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        EXPECT_TRUE(engine.SetBlockDirectAudio(false));
+        EXPECT_TRUE(!engine.BlockDirectAudio());
+        EXPECT_TRUE(engine.BlockedSessionCount() == 0);
+#endif
+
+        engine.Shutdown();
     }
 
     // -------------------------------------------------------------------------
@@ -459,6 +647,9 @@ int main() {
     TestWireProtocolAndNetworkStreaming();
     TestConfigStore();
     TestConcurrencyStress();
+    TestRegressionEdgeCases();
+    TestGainRampingSoftLimiterAndNanSanitization();
+    TestBlockDirectAudioLifecycle();
 
     if (g_failures == 0) {
         std::cout << "ALL TESTS PASSED\n";

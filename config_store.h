@@ -51,6 +51,7 @@ namespace config {
     struct AppConfig {
         uint32_t network_latency_ms = 30;
         std::string view_mode = "cards";
+        bool block_direct_audio = false;
         std::vector<SavedOutput> outputs;
         std::vector<SavedInput> inputs;
         std::vector<SavedChannel> channels;

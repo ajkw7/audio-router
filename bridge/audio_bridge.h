@@ -73,6 +73,7 @@ public:
 
     VirtualCableInfo vcable_primary_action();
     VirtualCableInfo vcable_state();
+    ActionResult toggle_block_direct_audio();
 
     ActionResult channel_stream_start(uint32_t channel_id, rust::Str ip, uint16_t port);
     ActionResult channel_stream_stop(uint32_t channel_id, rust::Str ip, uint16_t port);
@@ -95,7 +96,7 @@ private:
     };
 
     struct ChannelSend {
-        std::unique_ptr<net::NetworkSender> sender;
+        std::shared_ptr<net::NetworkSender> sender;
         std::string target_name;
         std::string ip;
         uint16_t port = 0;
@@ -104,6 +105,8 @@ private:
 
     void refresh_sources_cache();
     void refresh_channel_tap(uint32_t channel_id);
+    void cleanup_unused_input(uint32_t input_id);
+    bool channel_has_vcable_and_app_overlap(uint32_t channel_id);
     uint32_t start_capture(const SourceCandidate& cand);
     uint32_t find_existing_input_id(
         const SourceCandidate& cand,

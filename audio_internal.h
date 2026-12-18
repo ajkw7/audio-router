@@ -42,12 +42,14 @@ namespace audio {
         ma_pcm_rb rb{};
         bool rb_initialized = false;
         std::atomic<float> peak_level{ 0.0f };
+        std::atomic<bool> reset_requested{ false };
 
         // Mixer-thread-only resampler & drift state
         ma_linear_resampler resampler{};
         bool resampler_initialized = false;
         bool primed = false;
         bool first_fill = true;
+        bool needs_fade_in = false;
         float smoothed_err = 0.0f;
         float integral_err = 0.0f;
         uint32_t last_rate_n = 10000;
@@ -123,15 +125,6 @@ namespace audio {
         bool RestartForPid(uint32_t new_pid);
 
     private:
-    struct NetworkStreamTracker {
-        bool has_seq = false;
-        uint32_t last_seq = 0;
-        float last_frame[2] = { 0.0f, 0.0f };
-
-        bool ProcessPacket(uint32_t seq, const float* samples, uint32_t frame_count,
-            std::vector<float>& gap_frames_out);
-    };
-
 #ifdef _WIN32
         bool ActivateLoopbackClient();
         bool ConfigureAndStartClient();
@@ -260,7 +253,9 @@ namespace audio {
         bool resampler_initialized_ = false;
         bool primed_ = false;
         bool first_fill_ = true;
+        bool needs_fade_in_ = false;
         float smoothed_err_ = 0.0f;
+        float integral_err_ = 0.0f;
         uint32_t last_rate_n_ = 10000;
         float smoothed_gain_ = 1.0f;
         float last_frame_[2] = { 0.0f, 0.0f };
@@ -311,6 +306,9 @@ namespace audio {
         void ClearTap();
         void InvokeTap(const float* samples, uint32_t frames) const;
 
+        float SmoothedGain() const { return smoothed_gain_; }
+        void SetSmoothedGain(float g) { smoothed_gain_ = g; }
+
     private:
         uint32_t id_;
         std::string name_;
@@ -327,6 +325,7 @@ namespace audio {
         std::atomic<float> peak_level_{ 0.0f };
         std::atomic<float> volume_{ 1.0f };
         std::atomic<bool> muted_{ false };
+        float smoothed_gain_ = 1.0f;
     };
 
     struct RoutingSnapshot {
@@ -372,6 +371,7 @@ namespace audio {
         bool has_seq = false;
         uint32_t last_seq = 0;
         float last_frame[2] = { 0.0f, 0.0f };
+        std::chrono::steady_clock::time_point last_seen{};
 
         bool ProcessPacket(uint32_t seq, const float* samples, uint32_t frame_count,
             std::vector<float>& gap_frames_out);
@@ -385,5 +385,6 @@ namespace audio {
 
     std::shared_ptr<AudioEngine::PlatformWatcherImpl> CreatePlatformWatcher(std::atomic<bool>* endpoints_changed);
     void DestroyPlatformWatcher(std::shared_ptr<AudioEngine::PlatformWatcherImpl>& watcher);
+    void NotifySessionBlockerEndpointsChanged(const std::shared_ptr<AudioEngine::SessionBlockerImpl>& blocker);
 
 }

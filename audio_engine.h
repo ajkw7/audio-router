@@ -93,6 +93,7 @@ namespace audio {
     struct ControlGain {
         std::atomic<float> volume{ 1.0f };
         std::atomic<bool> muted{ false };
+        float smoothed_gain = 1.0f; // Mixer-thread-only
     };
 
     class AudioEngine {
@@ -193,9 +194,15 @@ namespace audio {
         static const char* VirtualCableDownloadUrl();
         static const char* VirtualCableDriverName();
         static void OpenVirtualCableDownloadPage();
+        static bool IsVirtualCableDevice(const std::string& name);
 
         struct NetworkServerImpl;
         struct PlatformWatcherImpl;
+        struct SessionBlockerImpl;
+
+        bool SetBlockDirectAudio(bool enable);
+        bool BlockDirectAudio() const;
+        uint32_t BlockedSessionCount() const;
 
         static constexpr uint16_t kDefaultNetworkAudioPort = 47991;
         static constexpr uint16_t kDefaultNetworkDiscoveryPort = 47990;
@@ -211,7 +218,7 @@ namespace audio {
         static std::string DefaultNetworkDeviceName();
 
         void RegisterNetworkInput(uint32_t device_id, NetworkInputSource* source);
-        void UnregisterNetworkInput(uint32_t device_id);
+        void UnregisterNetworkInput(uint32_t device_id, NetworkInputSource* source);
 
         void SetNetworkLatencyMs(uint32_t ms);
         uint32_t NetworkLatencyMs() const;
@@ -221,6 +228,7 @@ namespace audio {
             std::string status_message;
         };
         DeviceChangeReport PollDeviceChanges();
+        void MarkTopologyDirty();
 
         // Test & diagnostics helpers
         void SetAutoStartMixerThread(bool enable) { auto_start_mixer_thread_ = enable; }
@@ -236,12 +244,12 @@ namespace audio {
         friend class Channel;
 
         static ChannelType ClassifyDevice(const char* name);
+        bool WouldCreateChannelCycleLocked(uint32_t source_channel_id, uint32_t target_channel_id) const;
         void StartMixerThreadIfNeeded();
         void StopMixerThread();
         void MixerThreadMain();
         void ProcessMixerTick(uint32_t frame_count);
         void PublishRoutingSnapshotLocked();
-        void MarkTopologyDirty();
 
 #ifdef _WIN32
         bool EnableVirtualCableWindows();
@@ -278,6 +286,8 @@ namespace audio {
 
         std::shared_ptr<NetworkServerImpl> network_server_;
         std::shared_ptr<PlatformWatcherImpl> platform_watcher_;
+        std::shared_ptr<SessionBlockerImpl> session_blocker_;
+        bool vcable_auto_enabled_ = false;
 
         bool auto_start_mixer_thread_ = true;
         std::atomic<bool> mixer_running_{ false };

@@ -7,6 +7,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <iostream>
 #include <mutex>
 #include <random>
@@ -59,6 +60,8 @@ namespace audio {
         uint32_t instance_id = 0;
 
         std::atomic<bool> running{ false };
+        std::mutex announce_mutex;
+        std::condition_variable announce_cv;
         std::thread receive_thread;
         std::thread announce_thread;
 
@@ -93,8 +96,21 @@ namespace audio {
             std::array<float, kMaxDecodedSamples> sample_buf{};
             std::vector<float> gap_buf;
             gap_buf.reserve(16 * net::kMaxPacketFrames * 2);
+            auto last_prune = std::chrono::steady_clock::now();
 
             while (impl->running.load(std::memory_order_acquire)) {
+                auto now = std::chrono::steady_clock::now();
+                if (now - last_prune > std::chrono::seconds(10)) {
+                    last_prune = now;
+                    for (auto it = impl->trackers.begin(); it != impl->trackers.end();) {
+                        if (now - it->second.last_seen > std::chrono::seconds(60)) {
+                            it = impl->trackers.erase(it);
+                        } else {
+                            ++it;
+                        }
+                    }
+                }
+
                 sockaddr_in from{};
 #ifdef _WIN32
                 int from_len = sizeof(from);
@@ -115,6 +131,7 @@ namespace audio {
                     continue;
                 }
 
+                now = std::chrono::steady_clock::now();
                 {
                     std::lock_guard<std::mutex> lock(impl->seen_mutex);
                     auto& entry = impl->seen[header.device_id];
@@ -123,10 +140,11 @@ namespace audio {
                     entry.info.address = net::AddressToString(from);
                     entry.info.sample_rate = header.sample_rate;
                     entry.info.channels = header.channels;
-                    entry.last_seen = std::chrono::steady_clock::now();
+                    entry.last_seen = now;
                 }
 
                 auto& tracker = impl->trackers[header.device_id];
+                tracker.last_seen = now;
                 if (!tracker.ProcessPacket(header.seq, sample_buf.data(), header.frame_count, gap_buf)) {
                     continue;
                 }
@@ -151,11 +169,21 @@ namespace audio {
             ann.instance_id = impl->instance_id;
             std::vector<uint8_t> packet = net::EncodeAnnounce(ann);
 
-            sockaddr_in dest = net::BroadcastAddress(impl->discovery_port);
+            std::vector<sockaddr_in> dests;
+            int refresh_counter = 0;
             while (impl->running.load(std::memory_order_acquire)) {
-                (void)sendto(impl->announce_socket, reinterpret_cast<const char*>(packet.data()),
-                    (int)packet.size(), 0, reinterpret_cast<sockaddr*>(&dest), sizeof(dest));
-                std::this_thread::sleep_for(kAnnounceInterval);
+                if (refresh_counter % 10 == 0) {
+                    dests = net::BroadcastAddresses(impl->announce_socket, impl->discovery_port);
+                }
+                ++refresh_counter;
+                for (const auto& dest : dests) {
+                    (void)sendto(impl->announce_socket, reinterpret_cast<const char*>(packet.data()),
+                        (int)packet.size(), 0, reinterpret_cast<const sockaddr*>(&dest), sizeof(dest));
+                }
+                std::unique_lock<std::mutex> lock(impl->announce_mutex);
+                impl->announce_cv.wait_for(lock, kAnnounceInterval, [&] {
+                    return !impl->running.load(std::memory_order_acquire);
+                });
             }
         }
     }
@@ -179,6 +207,7 @@ namespace audio {
             !net::SetReceiveTimeout(impl->audio_socket, kNetworkRecvTimeoutMs)) {
             std::cerr << "[audio] StartNetworkServer: failed to bind UDP audio port " << audio_port << "\n";
             net::CloseSocket(impl->audio_socket);
+            net::ShutdownSockets();
             return false;
         }
 
@@ -187,6 +216,7 @@ namespace audio {
             std::cerr << "[audio] StartNetworkServer: failed to create broadcast socket\n";
             net::CloseSocket(impl->audio_socket);
             net::CloseSocket(impl->announce_socket);
+            net::ShutdownSockets();
             return false;
         }
 
@@ -203,7 +233,11 @@ namespace audio {
 
     void AudioEngine::StopNetworkServer() {
         if (!network_server_) return;
-        network_server_->running.store(false, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lock(network_server_->announce_mutex);
+            network_server_->running.store(false, std::memory_order_release);
+        }
+        network_server_->announce_cv.notify_all();
         if (network_server_->receive_thread.joinable()) network_server_->receive_thread.join();
         if (network_server_->announce_thread.joinable()) network_server_->announce_thread.join();
         net::CloseSocket(network_server_->audio_socket);
@@ -234,6 +268,10 @@ namespace audio {
                 ++it;
             }
         }
+        std::sort(result.begin(), result.end(), [](const NetworkSenderInfo& a, const NetworkSenderInfo& b) {
+            if (a.name != b.name) return a.name < b.name;
+            return a.device_id < b.device_id;
+        });
         return result;
     }
 
@@ -270,10 +308,13 @@ namespace audio {
         network_server_->active[device_id] = source;
     }
 
-    void AudioEngine::UnregisterNetworkInput(uint32_t device_id) {
+    void AudioEngine::UnregisterNetworkInput(uint32_t device_id, NetworkInputSource* source) {
         if (!network_server_) return;
         std::lock_guard<std::mutex> lock(network_server_->active_mutex);
-        network_server_->active.erase(device_id);
+        auto it = network_server_->active.find(device_id);
+        if (it != network_server_->active.end() && it->second == source) {
+            network_server_->active.erase(it);
+        }
     }
 
 }

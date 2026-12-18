@@ -14,6 +14,7 @@ final class AudioStreamer: NSObject, ObservableObject {
 
     private let engine = AVAudioEngine()
     private var converter: AVAudioConverter?
+    private let connectionLock = NSLock()
     private var connection: NWConnection?
     private let discovery = DiscoveryClient()
 
@@ -34,9 +35,13 @@ final class AudioStreamer: NSObject, ObservableObject {
     func stop() {
         engine.inputNode.removeTap(onBus: 0)
         if engine.isRunning { engine.stop() }
-        connection?.cancel()
+        connectionLock.lock()
+        let conn = connection
         connection = nil
+        connectionLock.unlock()
+        conn?.cancel()
         discovery.stop()
+        pendingSamples.removeAll(keepingCapacity: false)
         state = .idle
         statusMessage = "Stopped"
     }
@@ -78,13 +83,16 @@ final class AudioStreamer: NSObject, ObservableObject {
         guard let nwPort = NWEndpoint.Port(rawValue: port) else { return }
         let conn = NWConnection(host: NWEndpoint.Host(ip), port: nwPort, using: .udp)
         conn.start(queue: .global(qos: .userInitiated))
+        connectionLock.lock()
         connection = conn
+        connectionLock.unlock()
         receiverName = name
         state = .streaming
         statusMessage = "Streaming to \(name) (\(ip))"
     }
 
     private func startCapture() throws {
+        pendingSamples.removeAll(keepingCapacity: false)
         let session = AVAudioSession.sharedInstance()
         try session.setCategory(.record, mode: .measurement, options: [])
         try session.setPreferredSampleRate(sampleRate)
@@ -163,7 +171,10 @@ final class AudioStreamer: NSObject, ObservableObject {
     }
 
     private func sendChunk(from samples: [Float], offset: Int, frameCount: Int) {
-        guard let connection = connection else { return }
+        connectionLock.lock()
+        let conn = connection
+        connectionLock.unlock()
+        guard let connection = conn else { return }
 
         let micros = UInt64(Date().timeIntervalSince(startTime) * 1_000_000)
         let packet = WireProtocol.buildAudioPacket(

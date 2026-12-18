@@ -11,7 +11,7 @@ use iced::window;
 use iced::{Alignment, Element, Length, Padding, Point, Subscription, Task, Theme};
 use std::collections::HashMap;
 use std::fmt;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewMode {
@@ -77,6 +77,8 @@ pub enum Message {
     ToggleStreamDrawer(u32),
     StreamStart(u32, String, u16),
     StreamStop(u32, String, u16),
+    ManualStreamInputChanged(String),
+    ManualStreamConnect(u32),
 
     AddSourceToChannel(u32, SourceChoice),
     CaptureAllSources(u32),
@@ -98,10 +100,35 @@ pub enum Message {
     NetworkLatencyChanged(u32),
     VirtualCablePrimary,
     VirtualCableRecheck,
+    ToggleBlockDirectAudio,
 
     Graph(GraphEvent),
     GraphAutoLayout,
     GraphResetPan,
+    PanFrame(Instant),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PanAnimation {
+    start: Point,
+    target: Point,
+    started_at: Option<Instant>,
+    duration: Duration,
+}
+
+pub fn pan_animation_duration(start: Point, target: Point) -> Duration {
+    let dist = (target.x - start.x).hypot(target.y - start.y);
+    let ms = (220.0 + dist.sqrt() * 8.5).clamp(260.0, 480.0);
+    Duration::from_millis(ms.round() as u64)
+}
+
+pub fn interpolate_pan(start: Point, target: Point, t: f32) -> Point {
+    let t = t.clamp(0.0, 1.0);
+    let ease = t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+    Point::new(
+        start.x + (target.x - start.x) * ease,
+        start.y + (target.y - start.y) * ease,
+    )
 }
 
 pub struct AudioRouterApp {
@@ -111,6 +138,7 @@ pub struct AudioRouterApp {
     status_text: String,
     active_modal: Option<Modal>,
     open_stream_drawer: Option<u32>,
+    manual_stream_input: String,
     editing_channel: Option<(u32, String)>,
 
     smoothed_output_vu: HashMap<u32, f32>,
@@ -121,6 +149,7 @@ pub struct AudioRouterApp {
 
     node_positions: HashMap<String, (f32, f32)>,
     graph_pan: Point,
+    graph_pan_anim: Option<PanAnimation>,
     graph_nodes: Vec<GraphNode>,
     graph_edges: Vec<GraphEdge>,
     graph_ports: Vec<GraphPort>,
@@ -128,6 +157,37 @@ pub struct AudioRouterApp {
     tick_counter: u32,
     config_dirty: bool,
     dirty_ticks: u32,
+}
+
+pub fn parse_stream_target(raw: &str) -> Result<(String, u16), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Enter an IPv4 address (e.g. 192.168.1.50).".to_string());
+    }
+    let (ip_part, port) = match trimmed.split_once(':') {
+        Some((ip_str, port_str)) => {
+            if port_str.contains(':') {
+                return Err("Invalid address — use IPv4 or IPv4:port.".to_string());
+            }
+            let p: u16 = port_str
+                .trim()
+                .parse()
+                .map_err(|_| "Port must be a number between 1 and 65535.".to_string())?;
+            if p == 0 {
+                return Err("Port must be between 1 and 65535.".to_string());
+            }
+            (ip_str.trim(), p)
+        }
+        None => (trimmed, 47991),
+    };
+    let ip: std::net::Ipv4Addr = ip_part
+        .parse()
+        .map_err(|_| format!("Invalid IPv4 address \"{ip_part}\"."))?;
+    Ok((ip.to_string(), port))
+}
+
+fn rename_input_id() -> iced::widget::Id {
+    iced::widget::Id::new("channel-rename-input")
 }
 
 pub fn smooth_vu_step(prev: f32, peak_hold: f32, raw_peak: f32) -> (f32, f32) {
@@ -168,6 +228,7 @@ impl AudioRouterApp {
             status_text: init.status_text,
             active_modal: None,
             open_stream_drawer: None,
+            manual_stream_input: String::new(),
             editing_channel: None,
             smoothed_output_vu: HashMap::new(),
             peak_output_vu: HashMap::new(),
@@ -176,6 +237,7 @@ impl AudioRouterApp {
             smoothed_input_vu: HashMap::new(),
             node_positions,
             graph_pan: Point::ORIGIN,
+            graph_pan_anim: None,
             graph_nodes: Vec::new(),
             graph_edges: Vec::new(),
             graph_ports: Vec::new(),
@@ -201,7 +263,26 @@ impl AudioRouterApp {
             } => Some(Message::EscapePressed),
             _ => None,
         });
-        Subscription::batch([ticks, closes, keys])
+        if self.graph_pan_anim.is_some() {
+            let frames = window::frames().map(Message::PanFrame);
+            Subscription::batch([ticks, closes, keys, frames])
+        } else {
+            Subscription::batch([ticks, closes, keys])
+        }
+    }
+
+    fn start_pan_reset(&mut self) {
+        if self.graph_pan.x.abs() < 0.5 && self.graph_pan.y.abs() < 0.5 {
+            self.graph_pan = Point::ORIGIN;
+            self.graph_pan_anim = None;
+        } else {
+            self.graph_pan_anim = Some(PanAnimation {
+                start: self.graph_pan,
+                target: Point::ORIGIN,
+                started_at: None,
+                duration: pan_animation_duration(self.graph_pan, Point::ORIGIN),
+            });
+        }
     }
 
     fn mark_dirty(&mut self) {
@@ -228,6 +309,16 @@ impl AudioRouterApp {
 
     fn refresh_snapshot(&mut self) {
         self.snapshot = self.backend.pin_mut().snapshot();
+        self.smoothed_output_vu
+            .retain(|id, _| self.snapshot.outputs.iter().any(|o| o.id == *id));
+        self.peak_output_vu
+            .retain(|id, _| self.snapshot.outputs.iter().any(|o| o.id == *id));
+        self.smoothed_channel_vu
+            .retain(|id, _| self.snapshot.channels.iter().any(|c| c.id == *id));
+        self.peak_channel_vu
+            .retain(|id, _| self.snapshot.channels.iter().any(|c| c.id == *id));
+        self.smoothed_input_vu
+            .retain(|id, _| self.snapshot.inputs.iter().any(|i| i.id == *id));
         self.rebuild_graph_cache();
     }
 
@@ -243,9 +334,15 @@ impl AudioRouterApp {
         }
     }
 
-    fn position_for(&mut self, key: &str, col: usize, row: usize) -> (f32, f32) {
+    fn position_for(&mut self, key: &str, legacy_key: Option<&str>, col: usize, row: usize) -> (f32, f32) {
         if let Some(&pos) = self.node_positions.get(key) {
             return pos;
+        }
+        if let Some(lk) = legacy_key {
+            if let Some(pos) = self.node_positions.remove(lk) {
+                self.node_positions.insert(key.to_string(), pos);
+                return pos;
+            }
         }
         let pos = graph::default_position(col, row);
         self.node_positions.insert(key.to_string(), pos);
@@ -260,8 +357,9 @@ impl AudioRouterApp {
 
         let mut nodes = Vec::new();
         for (i, inp) in inputs.iter().enumerate() {
-            let key = format!("input:{}", inp.id);
-            let (x, y) = self.position_for(&key, 0, i);
+            let key = format!("source:{}:{}", inp.kind, inp.name);
+            let legacy = format!("input:{}", inp.id);
+            let (x, y) = self.position_for(&key, Some(&legacy), 0, i);
             let (badge, tint) = theme::source_badge_and_tint(&inp.kind, &inp.device_type);
             let vu = self
                 .smoothed_input_vu
@@ -286,8 +384,9 @@ impl AudioRouterApp {
 
         let mut row = inputs.len();
         for pend in &pending {
-            let key = format!("pending:{}", pend.name);
-            let (x, y) = self.position_for(&key, 0, row);
+            let key = format!("source:{}:{}", pend.kind, pend.name);
+            let legacy = format!("pending:{}", pend.name);
+            let (x, y) = self.position_for(&key, Some(&legacy), 0, row);
             row += 1;
             let (badge, tint) = theme::source_badge_and_tint(&pend.kind, &pend.device_type);
             nodes.push(GraphNode {
@@ -308,7 +407,7 @@ impl AudioRouterApp {
 
         for (i, ch) in channels.iter().enumerate() {
             let key = format!("channel:{}", ch.id);
-            let (x, y) = self.position_for(&key, 1, i);
+            let (x, y) = self.position_for(&key, None, 1, i);
             let vu = self
                 .smoothed_channel_vu
                 .get(&ch.id)
@@ -331,8 +430,9 @@ impl AudioRouterApp {
         }
 
         for (i, out) in outputs.iter().enumerate() {
-            let key = format!("output:{}", out.id);
-            let (x, y) = self.position_for(&key, 2, i);
+            let key = format!("output:{}", out.name);
+            let legacy = format!("output:{}", out.id);
+            let (x, y) = self.position_for(&key, Some(&legacy), 2, i);
             let (badge, tint) = theme::output_badge_and_tint(&out.device_type);
             let vu = self
                 .smoothed_output_vu
@@ -439,12 +539,14 @@ impl AudioRouterApp {
         match message {
             Message::Tick => {
                 self.tick_counter = self.tick_counter.wrapping_add(1);
-                let poll_slow = self.tick_counter % 30 == 0;
+                let poll_slow =
+                    self.graph_pan_anim.is_none() && self.tick_counter.is_multiple_of(30);
                 let poll = self.backend.pin_mut().poll_tick(poll_slow);
 
                 if !poll.status_message.is_empty() {
                     self.status_text = poll.status_message;
                 }
+                self.snapshot.blocked_session_count = poll.blocked_session_count;
 
                 for r in &poll.output_peaks {
                     let prev = self.smoothed_output_vu.get(&r.id).copied().unwrap_or(0.0);
@@ -492,6 +594,48 @@ impl AudioRouterApp {
                                 .get(&(n.id as u32))
                                 .copied()
                                 .unwrap_or(0.0),
+                        };
+                    }
+                    for e in &mut self.graph_edges {
+                        e.active = match e.remove_kind {
+                            "input-channel" => {
+                                let vu = self.smoothed_input_vu.get(&e.a).copied().unwrap_or(0.0);
+                                let global_muted = self
+                                    .snapshot
+                                    .inputs
+                                    .iter()
+                                    .find(|i| i.id == e.a)
+                                    .is_some_and(|i| i.muted);
+                                let ch_in_muted = self
+                                    .snapshot
+                                    .channels
+                                    .iter()
+                                    .find(|c| c.id == e.b)
+                                    .and_then(|c| c.inputs.iter().find(|ci| ci.input_id == e.a))
+                                    .is_some_and(|ci| ci.muted);
+                                vu > 0.02 && !global_muted && !ch_in_muted
+                            }
+                            "channel-channel" => {
+                                let vu = self.smoothed_channel_vu.get(&e.a).copied().unwrap_or(0.0);
+                                let ch_muted = self
+                                    .snapshot
+                                    .channels
+                                    .iter()
+                                    .find(|c| c.id == e.a)
+                                    .is_some_and(|c| c.muted);
+                                vu > 0.02 && !ch_muted
+                            }
+                            "channel-output" => {
+                                let vu = self.smoothed_channel_vu.get(&e.a).copied().unwrap_or(0.0);
+                                let out_muted = self
+                                    .snapshot
+                                    .outputs
+                                    .iter()
+                                    .find(|o| o.id == e.b)
+                                    .is_some_and(|o| o.muted);
+                                vu > 0.02 && !out_muted
+                            }
+                            _ => false,
                         };
                     }
                 }
@@ -564,6 +708,7 @@ impl AudioRouterApp {
 
             Message::StartRenameChannel(id, current) => {
                 self.editing_channel = Some((id, current));
+                return iced::widget::operation::focus(rename_input_id());
             }
 
             Message::RenameInputChanged(val) => {
@@ -580,6 +725,7 @@ impl AudioRouterApp {
             }
 
             Message::ToggleStreamDrawer(id) => {
+                self.manual_stream_input.clear();
                 self.open_stream_drawer = if self.open_stream_drawer == Some(id) {
                     None
                 } else {
@@ -595,6 +741,25 @@ impl AudioRouterApp {
             Message::StreamStop(cid, ip, port) => {
                 let res = self.backend.pin_mut().channel_stream_stop(cid, &ip, port);
                 self.apply_action(res, true);
+            }
+
+            Message::ManualStreamInputChanged(val) => {
+                self.manual_stream_input = val;
+            }
+
+            Message::ManualStreamConnect(cid) => {
+                match parse_stream_target(&self.manual_stream_input) {
+                    Ok((ip, port)) => {
+                        let res = self.backend.pin_mut().channel_stream_start(cid, &ip, port);
+                        if res.ok {
+                            self.manual_stream_input.clear();
+                        }
+                        self.apply_action(res, true);
+                    }
+                    Err(msg) => {
+                        self.status_text = msg;
+                    }
+                }
             }
 
             Message::AddSourceToChannel(cid, choice) => {
@@ -713,6 +878,12 @@ impl AudioRouterApp {
                 self.snapshot.vcable = self.backend.pin_mut().vcable_state();
             }
 
+            Message::ToggleBlockDirectAudio => {
+                self.active_modal = None;
+                let res = self.backend.pin_mut().toggle_block_direct_audio();
+                self.apply_action(res, true);
+            }
+
             Message::Graph(ev) => match ev {
                 GraphEvent::NodeMoved { pos_key, x, y } => {
                     self.node_positions.insert(pos_key.clone(), (x, y));
@@ -747,6 +918,7 @@ impl AudioRouterApp {
                 }
 
                 GraphEvent::PanChanged { x, y } => {
+                    self.graph_pan_anim = None;
                     self.graph_pan = Point::new(x, y);
                 }
 
@@ -817,6 +989,12 @@ impl AudioRouterApp {
                 }
 
                 GraphEvent::RemoveChannel { id } => {
+                    if self.open_stream_drawer == Some(id) {
+                        self.open_stream_drawer = None;
+                    }
+                    if self.editing_channel.as_ref().map(|(cid, _)| *cid) == Some(id) {
+                        self.editing_channel = None;
+                    }
                     let res = self.backend.pin_mut().remove_channel(id);
                     self.apply_action(res, true);
                 }
@@ -827,10 +1005,10 @@ impl AudioRouterApp {
                     .snapshot
                     .inputs
                     .iter()
-                    .map(|i| format!("input:{}", i.id))
+                    .map(|i| format!("source:{}:{}", i.kind, i.name))
                     .collect();
                 for p in &self.snapshot.pending_sources {
-                    input_keys.push(format!("pending:{}", p.name));
+                    input_keys.push(format!("source:{}:{}", p.kind, p.name));
                 }
                 let channel_keys: Vec<String> = self
                     .snapshot
@@ -842,19 +1020,33 @@ impl AudioRouterApp {
                     .snapshot
                     .outputs
                     .iter()
-                    .map(|o| format!("output:{}", o.id))
+                    .map(|o| format!("output:{}", o.name))
                     .collect();
                 let fresh = graph::auto_layout_positions(&input_keys, &channel_keys, &output_keys);
                 for (k, pos) in fresh {
                     self.node_positions.insert(k, pos);
                 }
-                self.graph_pan = Point::ORIGIN;
+                self.start_pan_reset();
                 self.rebuild_graph_cache();
                 self.mark_dirty();
             }
 
             Message::GraphResetPan => {
-                self.graph_pan = Point::ORIGIN;
+                self.start_pan_reset();
+            }
+
+            Message::PanFrame(now) => {
+                if let Some(anim) = &mut self.graph_pan_anim {
+                    let started = *anim.started_at.get_or_insert(now);
+                    let elapsed = now.saturating_duration_since(started).as_secs_f32();
+                    let t = elapsed / anim.duration.as_secs_f32();
+                    if t >= 1.0 {
+                        self.graph_pan = anim.target;
+                        self.graph_pan_anim = None;
+                    } else {
+                        self.graph_pan = interpolate_pan(anim.start, anim.target, t);
+                    }
+                }
             }
         }
 
@@ -950,12 +1142,22 @@ impl AudioRouterApp {
         .padding(3)
         .style(theme::well_style);
 
-        let vc_dot_color = if self.snapshot.vcable.active {
+        let block_dot_color = if self.snapshot.block_direct_audio {
             theme::SIGNAL_GREEN
         } else if self.snapshot.vcable.installed {
             theme::METER_AMBER
         } else {
             theme::TEXT_MUTED
+        };
+        let block_label = if self.snapshot.block_direct_audio && self.snapshot.blocked_session_count > 0 {
+            format!("Router Only · {}", self.snapshot.blocked_session_count)
+        } else {
+            "Router Only".to_string()
+        };
+        let block_msg = if self.snapshot.block_direct_audio || self.snapshot.vcable.installed {
+            Message::ToggleBlockDirectAudio
+        } else {
+            Message::OpenModal(Modal::VirtualCable)
         };
 
         let actions = row![
@@ -965,15 +1167,19 @@ impl AudioRouterApp {
                 .on_press(Message::RescanDevices),
             button(
                 row![
-                    text("●").size(8).color(vc_dot_color),
-                    text("System Audio").size(12),
+                    text("●").size(8).color(block_dot_color),
+                    text(block_label).size(12),
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center)
             )
             .padding([7, 14])
-            .style(theme::pill_secondary)
-            .on_press(Message::OpenModal(Modal::VirtualCable)),
+            .style(if self.snapshot.block_direct_audio {
+                theme::pill_primary
+            } else {
+                theme::pill_secondary
+            })
+            .on_press(block_msg),
             button(text(format!("Latency · {} ms", self.snapshot.network_latency_ms)).size(12))
                 .padding([7, 14])
                 .style(theme::pill_secondary)
@@ -1127,6 +1333,7 @@ impl AudioRouterApp {
 
         let name_widget: Element<'a, Message> = match &self.editing_channel {
             Some((eid, buf)) if *eid == ch.id => text_input("Channel name", buf)
+                .id(rename_input_id())
                 .size(14)
                 .padding([4, 8])
                 .style(theme::studio_text_input)
@@ -1229,12 +1436,13 @@ impl AudioRouterApp {
                     let port = r.port;
                     let state_txt = if r.active {
                         match r.state.as_str() {
-                            "streaming" => "Streaming",
-                            "error" => "Error",
-                            _ => "Connecting…",
+                            "streaming" => "Streaming".to_string(),
+                            "error" if !r.error_message.is_empty() => r.error_message.clone(),
+                            "error" => "Error".to_string(),
+                            _ => "Connecting…".to_string(),
                         }
                     } else {
-                        "Idle"
+                        "Idle".to_string()
                     };
                     let state_col = if r.active {
                         theme::send_state_color(&r.state)
@@ -1272,6 +1480,25 @@ impl AudioRouterApp {
                 }
             }
 
+            let cid = ch.id;
+            drawer = drawer.push(
+                row![
+                    text_input("Manual IP[:port], e.g. 192.168.1.50", &self.manual_stream_input)
+                        .size(11)
+                        .padding([5, 8])
+                        .style(theme::studio_text_input)
+                        .on_input(Message::ManualStreamInputChanged)
+                        .on_submit(Message::ManualStreamConnect(cid))
+                        .width(Length::Fill),
+                    button(text("Connect").size(11))
+                        .padding([5, 12])
+                        .style(theme::pill_secondary)
+                        .on_press(Message::ManualStreamConnect(cid)),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            );
+
             content = content.push(
                 container(drawer)
                     .padding(10)
@@ -1295,45 +1522,50 @@ impl AudioRouterApp {
         } else {
             let mut strips = column![].spacing(6);
             for inp in &ch.inputs {
-                let (badge, tint) = theme::source_badge_and_tint(&inp.kind, "wired");
+                let (badge, tint) = theme::source_badge_and_tint(&inp.kind, &inp.device_type);
                 let iid = inp.input_id;
                 let cid = ch.id;
+                let in_vu = self.smoothed_input_vu.get(&iid).copied().unwrap_or(0.0);
                 strips = strips.push(
                     container(
-                        row![
-                            widgets::category_badge(badge, tint),
-                            text(&inp.name)
-                                .size(12)
-                                .color(theme::TEXT_PRIMARY)
-                                .width(Length::Fill),
-                            button(text("M").size(10))
-                                .padding([3, 7])
-                                .style(theme::mute_button(inp.muted))
-                                .on_press(Message::ToggleChannelInputMute(cid, iid)),
-                            slider(0..=100, inp.volume, move |v| {
-                                Message::ChannelInputVolumeChanged(cid, iid, v)
-                            })
-                            .width(Length::Fixed(72.0))
-                            .style(theme::studio_slider),
-                            text(if inp.muted {
-                                "OFF".to_string()
-                            } else {
-                                format!("{}%", inp.volume)
-                            })
-                            .size(10)
-                            .color(if inp.muted {
-                                theme::DANGER_RED
-                            } else {
-                                theme::TEXT_SECONDARY
-                            })
-                            .width(Length::Fixed(32.0)),
-                            button(text("×").size(13))
-                                .padding([2, 6])
-                                .style(theme::icon_remove_button)
-                                .on_press(Message::RemoveInputFromChannel(cid, iid)),
+                        column![
+                            row![
+                                widgets::category_badge(badge, tint),
+                                text(&inp.name)
+                                    .size(12)
+                                    .color(theme::TEXT_PRIMARY)
+                                    .width(Length::Fill),
+                                button(text("M").size(10))
+                                    .padding([3, 7])
+                                    .style(theme::mute_button(inp.muted))
+                                    .on_press(Message::ToggleChannelInputMute(cid, iid)),
+                                slider(0..=100, inp.volume, move |v| {
+                                    Message::ChannelInputVolumeChanged(cid, iid, v)
+                                })
+                                .width(Length::Fixed(72.0))
+                                .style(theme::studio_slider),
+                                text(if inp.muted {
+                                    "OFF".to_string()
+                                } else {
+                                    format!("{}%", inp.volume)
+                                })
+                                .size(10)
+                                .color(if inp.muted {
+                                    theme::DANGER_RED
+                                } else {
+                                    theme::TEXT_SECONDARY
+                                })
+                                .width(Length::Fixed(32.0)),
+                                button(text("×").size(13))
+                                    .padding([2, 6])
+                                    .style(theme::icon_remove_button)
+                                    .on_press(Message::RemoveInputFromChannel(cid, iid)),
+                            ]
+                            .spacing(8)
+                            .align_y(Alignment::Center),
+                            widgets::vu_meter(in_vu, 0.0, Length::Fill, 3.0),
                         ]
-                        .spacing(8)
-                        .align_y(Alignment::Center),
+                        .spacing(5),
                     )
                     .padding([6, 10])
                     .width(Length::Fill)
@@ -1624,6 +1856,12 @@ impl AudioRouterApp {
             theme::DANGER_RED
         };
 
+        let primary_msg = if vc.installed {
+            Message::ToggleBlockDirectAudio
+        } else {
+            Message::VirtualCablePrimary
+        };
+
         let mut col = column![
             row![
                 widgets::category_badge("SYS", theme::ACCENT_BLUE),
@@ -1653,7 +1891,7 @@ impl AudioRouterApp {
                 button(text(&vc.primary_text).size(12))
                     .padding([8, 16])
                     .style(theme::pill_primary)
-                    .on_press(Message::VirtualCablePrimary),
+                    .on_press(primary_msg),
                 Space::new().width(Length::Fill),
                 button(text("Close").size(12))
                     .padding([8, 14])
@@ -1671,6 +1909,26 @@ impl AudioRouterApp {
                     .padding([7, 14])
                     .style(theme::pill_secondary)
                     .on_press(Message::VirtualCableRecheck),
+            );
+        }
+
+        if !vc.installed {
+            col = col.push(
+                container(
+                    column![
+                        text("Only routing microphones or LAN audio? You can mute all local Windows apps without VB-Cable (note: Windows also silences local [APP] captures when muted).")
+                            .size(11)
+                            .color(theme::TEXT_MUTED),
+                        button(text("Mute local apps anyway (mics & LAN only)").size(11))
+                            .padding([6, 12])
+                            .style(theme::pill_secondary)
+                            .on_press(Message::ToggleBlockDirectAudio),
+                    ]
+                    .spacing(8),
+                )
+                .padding(12)
+                .width(Length::Fill)
+                .style(theme::well_style),
             );
         }
 
@@ -1806,5 +2064,49 @@ mod tests {
         let mut backend = ffi::create_backend();
         assert!(!backend.is_null());
         backend.pin_mut().shutdown();
+    }
+
+    #[test]
+    fn test_parse_stream_target() {
+        assert_eq!(
+            parse_stream_target("192.168.1.50"),
+            Ok(("192.168.1.50".to_string(), 47991))
+        );
+        assert_eq!(
+            parse_stream_target("  10.0.0.4 : 48000  "),
+            Ok(("10.0.0.4".to_string(), 48000))
+        );
+        assert!(parse_stream_target("").is_err());
+        assert!(parse_stream_target("192.168.1.50:0").is_err());
+        assert!(parse_stream_target("192.168.1.50:70000").is_err());
+        assert!(parse_stream_target("192.168.1.50:abc").is_err());
+        assert!(parse_stream_target("not-an-ip").is_err());
+        assert!(parse_stream_target("192.168.1.1:47991:1").is_err());
+    }
+
+    #[test]
+    fn test_interpolate_pan_smootherstep() {
+        let start = Point::new(200.0, -100.0);
+        let target = Point::ORIGIN;
+        let p0 = interpolate_pan(start, target, 0.0);
+        let p_quarter = interpolate_pan(start, target, 0.25);
+        let p_mid = interpolate_pan(start, target, 0.5);
+        let p_three_quarter = interpolate_pan(start, target, 0.75);
+        let p1 = interpolate_pan(start, target, 1.0);
+
+        assert!((p0.x - 200.0).abs() < 1e-4 && (p0.y + 100.0).abs() < 1e-4);
+        // Gentle ease-in at t=0.25 (smootherstep ~0.1035 -> ~179.3)
+        assert!(p_quarter.x > 170.0 && p_quarter.x < 190.0);
+        // Symmetric midpoint at t=0.5 (ease=0.5)
+        assert!((p_mid.x - 100.0).abs() < 1e-4 && (p_mid.y + 50.0).abs() < 1e-4);
+        // Gentle ease-out at t=0.75 (smootherstep ~0.8965 -> ~20.7)
+        assert!(p_three_quarter.x > 10.0 && p_three_quarter.x < 30.0);
+        assert!(p1.x.abs() < 1e-4 && p1.y.abs() < 1e-4);
+
+        let short_dur = pan_animation_duration(Point::new(10.0, 0.0), target);
+        let long_dur = pan_animation_duration(Point::new(4000.0, 3000.0), target);
+        assert!(short_dur >= Duration::from_millis(260));
+        assert!(long_dur <= Duration::from_millis(480));
+        assert!(long_dur > short_dur);
     }
 }
