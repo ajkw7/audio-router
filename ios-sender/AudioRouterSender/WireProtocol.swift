@@ -1,3 +1,5 @@
+import CommonCrypto
+import CryptoKit
 import Foundation
 
 enum WireProtocol {
@@ -6,6 +8,10 @@ enum WireProtocol {
     static let protocolVersion: UInt8 = 1
     static let audioFormatF32: UInt8 = 0
     static let audioFormatS16LE: UInt8 = 1
+    static let audioFlagPersistentId: UInt8 = 0x01
+    static let audioFlagSigned: UInt8 = 0x02
+    static let authTagBytes = 16
+    static let minLanKeyLength = 8
     static let deviceNameMaxLen = 32
 
     static let maxPacketFrames = 240
@@ -15,6 +21,24 @@ enum WireProtocol {
         let audioPort: UInt16
         let sampleRate: UInt32
         let channels: UInt8
+    }
+
+    /// The address in plain form, or nil unless it is a dotted IPv4 address that a receiver can have.
+    /// Host names are refused, so nothing typed here causes a DNS lookup.
+    static func receiverAddress(_ text: String) -> String? {
+        let parts = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4 else { return nil }
+        var numbers: [UInt8] = []
+        for part in parts {
+            guard (1...3).contains(part.utf8.count),
+                  part.utf8.allSatisfy({ (0x30...0x39).contains($0) }),
+                  part.count == 1 || part.first != "0", // some systems read a leading zero as octal
+                  let number = UInt8(part) else { return nil }
+            numbers.append(number)
+        }
+        guard numbers[0] != 0, numbers[0] < 224 else { return nil } // multicast, reserved, broadcast
+        return numbers.map(String.init).joined(separator: ".")
     }
 
     private static func readU16BE(_ b: [UInt8], at offset: Int) -> UInt16 {
@@ -42,7 +66,13 @@ enum WireProtocol {
     }
 
     private static func nameField(_ s: String, length: Int = deviceNameMaxLen) -> [UInt8] {
-        var bytes = Array(s.utf8.prefix(length - 1))
+        // Whole characters only: a name cut inside one is not valid UTF-8.
+        var bytes: [UInt8] = []
+        for scalar in s.unicodeScalars {
+            let encoded = Array(String(scalar).utf8)
+            if bytes.count + encoded.count > length - 1 { break }
+            bytes.append(contentsOf: encoded)
+        }
         bytes.append(contentsOf: repeatElement(UInt8(0), count: length - bytes.count))
         return bytes
     }
@@ -60,19 +90,35 @@ enum WireProtocol {
         return AnnouncePacket(receiverName: name, audioPort: audioPort, sampleRate: sampleRate, channels: channels)
     }
 
+    /// The same derivation as `PacketKey::FromPassword` in `net_auth.h`. Takes a moment, on purpose.
+    static func packetKey(fromPassword password: String) -> SymmetricKey? {
+        let secret = Array(password.utf8)
+        let salt = Array("AudioRouter LAN key v1".utf8)
+        var derived = [UInt8](repeating: 0, count: 32)
+        let status = secret.withUnsafeBytes { bytes in
+            CCKeyDerivationPBKDF(
+                CCPBKDFAlgorithm(kCCPBKDF2), bytes.bindMemory(to: CChar.self).baseAddress, secret.count,
+                salt, salt.count, CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA256), 100_000,
+                &derived, derived.count)
+        }
+        return status == Int32(kCCSuccess) ? SymmetricKey(data: derived) : nil
+    }
+
+    /// With a key, `timestampUs` has to be the time since 1970 and to rise with every packet.
     static func buildAudioPacket(deviceId: UInt32, deviceName: String, seq: UInt32,
                                   timestampUs: UInt64, sampleRate: UInt32, channels: UInt8,
                                   format: UInt8 = audioFormatS16LE,
-                                  samples: [Float], offset: Int, frameCount: Int) -> Data {
+                                  samples: [Float], offset: Int, frameCount: Int,
+                                  key: SymmetricKey? = nil) -> Data {
         let sampleCount = frameCount * Int(channels)
         let payloadBytes = sampleCount * (format == audioFormatS16LE ? 2 : 4)
-        var packet = Data(capacity: 64 + payloadBytes)
+        var packet = Data(capacity: 64 + payloadBytes + authTagBytes)
 
         packet.append(contentsOf: [0x41, 0x52, 0x41, 0x55])
         packet.append(protocolVersion)
         packet.append(format)
         packet.append(channels)
-        packet.append(0)
+        packet.append(audioFlagPersistentId | (key == nil ? 0 : audioFlagSigned))
         packet.append(contentsOf: writeU32BE(sampleRate))
         packet.append(contentsOf: writeU32BE(deviceId))
         packet.append(contentsOf: nameField(deviceName))
@@ -94,6 +140,9 @@ enum WireProtocol {
                 var bits = samples[offset + i].bitPattern.littleEndian
                 withUnsafeBytes(of: &bits) { packet.append(contentsOf: $0) }
             }
+        }
+        if let key = key {
+            packet.append(contentsOf: HMAC<SHA256>.authenticationCode(for: packet, using: key).prefix(authTagBytes))
         }
         return packet
     }

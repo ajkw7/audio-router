@@ -7,6 +7,7 @@ fn main() {
         "audio_network_server.cpp",
         "audio_platform.cpp",
         "network_sender.cpp",
+        "source_watcher.cpp",
         "config_store.cpp",
     ];
 
@@ -42,12 +43,17 @@ Run `rustup override set stable-x86_64-pc-windows-msvc` or `.\\setup.ps1`."
     for header in [
         "src/ffi.rs",
         "bridge/audio_bridge.h",
+        "audio_dsp.h",
         "audio_engine.h",
         "audio_internal.h",
         "config_store.h",
+        "net_auth.h",
         "net_protocol.h",
         "net_sockets.h",
+        "pending_routes.h",
         "network_sender.h",
+        "default_devices.h",
+        "source_watcher.h",
         "miniaudio.h",
     ] {
         println!("cargo:rerun-if-changed={header}");

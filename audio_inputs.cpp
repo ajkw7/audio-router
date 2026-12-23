@@ -421,10 +421,10 @@ namespace audio {
     // NetworkInputSource
     // -------------------------------------------------------------------------
 
-    NetworkInputSource::NetworkInputSource(uint32_t id, uint32_t device_id, std::string name,
-        uint32_t channels, AudioEngine* engine)
-        : id_(id), device_id_(device_id), name_(std::move(name)), channel_count_(channels),
-        engine_(engine), stream_buf_(channels, kEngineSampleRate) {
+    NetworkInputSource::NetworkInputSource(uint32_t id, uint32_t device_id, bool persistent_id,
+        std::string name, uint32_t channels, AudioEngine* engine)
+        : id_(id), device_id_(device_id), persistent_id_(persistent_id), name_(std::move(name)),
+        channel_count_(channels), engine_(engine), stream_buf_(channels, kEngineSampleRate) {
     }
 
     NetworkInputSource::~NetworkInputSource() {

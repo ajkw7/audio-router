@@ -4,6 +4,7 @@ use iced::widget::canvas::{self, Canvas, Event, Frame, Geometry, Path, Stroke, T
 use iced::{Color, Element, Length, Point, Rectangle, Renderer, Size, Theme};
 use std::collections::HashMap;
 
+pub const MAX_VOLUME: u32 = 200; // percent
 pub const NODE_WIDTH: f32 = 212.0;
 pub const NODE_HEIGHT: f32 = 104.0;
 pub const COLUMN_GAP: f32 = 280.0;
@@ -48,8 +49,10 @@ pub struct GraphNode {
     pub x: f32,
     pub y: f32,
     pub pending: bool,
+    pub absent: bool, // a saved route's device, app or sender that is not there; also pending
     pub volume: u32,
     pub muted: bool,
+    pub solo: bool, // channels only
     pub vu_level: f32,
 }
 
@@ -103,6 +106,9 @@ pub enum GraphEvent {
     ToggleMute {
         kind: NodeKind,
         id: i32,
+    },
+    ToggleSolo {
+        id: u32,
     },
     RemoveChannel {
         id: u32,
@@ -259,11 +265,24 @@ fn delete_rect(node: &GraphNode) -> Rectangle {
     )
 }
 
+fn solo_rect(node: &GraphNode) -> Rectangle {
+    Rectangle::new(
+        Point::new(node.x + NODE_WIDTH - 52.0, node.y + 10.0),
+        Size::new(20.0, 20.0),
+    )
+}
+
 fn volume_from_world_x(node_x: f32, world_x: f32) -> u32 {
     let bar_x = node_x + 42.0;
     let bar_w = NODE_WIDTH - 88.0;
     let ratio = ((world_x - bar_x) / bar_w).clamp(0.0, 1.0);
-    (ratio * 100.0).round() as u32
+    let volume = (ratio * MAX_VOLUME as f32).round() as u32;
+    // One pixel is more than 1%, so make exactly 100% easy to hit.
+    if volume.abs_diff(100) <= 3 {
+        100
+    } else {
+        volume
+    }
 }
 
 fn draw_bezier(frame: &mut Frame, p1: Point, p2: Point, color: Color, width: f32) {
@@ -359,6 +378,13 @@ impl<'a> canvas::Program<GraphEvent> for GraphPatchbay<'a> {
                     if n.kind == NodeKind::Channel && delete_rect(n).contains(wp) {
                         return Some(
                             canvas::Action::publish(GraphEvent::RemoveChannel { id: n.id as u32 })
+                                .and_capture(),
+                        );
+                    }
+
+                    if n.kind == NodeKind::Channel && solo_rect(n).contains(wp) {
+                        return Some(
+                            canvas::Action::publish(GraphEvent::ToggleSolo { id: n.id as u32 })
                                 .and_capture(),
                         );
                     }
@@ -713,8 +739,28 @@ impl<'a> canvas::Program<GraphEvent> for GraphPatchbay<'a> {
                 ..Default::default()
             });
 
-            // Channel delete button
+            // Channel solo and delete buttons
             if n.kind == NodeKind::Channel {
+                let solo = Path::rounded_rectangle(
+                    Point::new(sx + NODE_WIDTH - 52.0, sy + 10.0),
+                    Size::new(20.0, 20.0),
+                    5.0.into(),
+                );
+                frame.fill(
+                    &solo,
+                    if n.solo {
+                        theme::with_alpha(theme::METER_AMBER, 0.18)
+                    } else {
+                        theme::BG_CONTROL
+                    },
+                );
+                frame.fill_text(Text {
+                    content: "S".to_string(),
+                    position: Point::new(sx + NODE_WIDTH - 45.5, sy + 13.5),
+                    color: if n.solo { theme::METER_AMBER } else { theme::TEXT_SECONDARY },
+                    size: 10.5.into(),
+                    ..Default::default()
+                });
                 let del_hovered = hover_world.is_some_and(|hw| delete_rect(n).contains(hw));
                 if del_hovered {
                     let dr = Path::rounded_rectangle(
@@ -758,7 +804,11 @@ impl<'a> canvas::Program<GraphEvent> for GraphPatchbay<'a> {
 
             if n.pending {
                 frame.fill_text(Text {
-                    content: "IDLE — drag port to capture".to_string(),
+                    content: if n.absent {
+                        "UNAVAILABLE — saved route".to_string()
+                    } else {
+                        "IDLE — drag port to capture".to_string()
+                    },
                     position: Point::new(sx + 12.0, sy + 72.0),
                     color: theme::TEXT_MUTED,
                     size: 11.0.into(),
@@ -804,7 +854,7 @@ impl<'a> canvas::Program<GraphEvent> for GraphPatchbay<'a> {
                 );
                 frame.fill(&track, theme::BG_CONTROL);
 
-                let ratio = (n.volume.min(100) as f32) / 100.0;
+                let ratio = n.volume.min(MAX_VOLUME) as f32 / MAX_VOLUME as f32;
                 if ratio > 0.0 {
                     let fill = Path::rounded_rectangle(
                         Point::new(bar_x, bar_y),
@@ -824,7 +874,7 @@ impl<'a> canvas::Program<GraphEvent> for GraphPatchbay<'a> {
                         format!("{}%", n.volume)
                     },
                     position: Point::new(sx + NODE_WIDTH - 38.0, sy + 73.0),
-                    color: if n.muted { theme::DANGER_RED } else { theme::TEXT_SECONDARY },
+                    color: theme::volume_color(n.volume, n.muted),
                     size: 10.5.into(),
                     ..Default::default()
                 });
@@ -971,6 +1021,17 @@ mod tests {
         let hit = hit_test_port(&ports, Point::new(101.0, 100.0), Some((PortKind::ChannelOut, 1)))
             .expect("should skip self ChannelIn and match channel 2");
         assert_eq!(hit.id, 2);
+    }
+
+    #[test]
+    fn test_volume_bar_reaches_200_and_finds_unity() {
+        let (left, width) = (42.0, NODE_WIDTH - 88.0);
+        assert_eq!(volume_from_world_x(0.0, left - 50.0), 0);
+        assert_eq!(volume_from_world_x(0.0, left + width * 0.25), 50);
+        for near in [-1.0, 0.0, 1.0] {
+            assert_eq!(volume_from_world_x(0.0, left + width * 0.5 + near), 100);
+        }
+        assert_eq!(volume_from_world_x(0.0, left + width + 50.0), MAX_VOLUME);
     }
 
     #[test]

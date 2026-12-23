@@ -23,7 +23,7 @@ pub mod ffi {
         pub kind: String,        // "physical" | "app" | "network"
         pub device_type: String, // "speaker" | "wired" | "bluetooth" | "unknown"
         pub name: String,
-        pub volume: u32, // 0..=100
+        pub volume: u32, // 0..=200
         pub muted: bool,
         pub peak_level: f32,
     }
@@ -44,6 +44,15 @@ pub mod ffi {
         pub name: String,
         pub volume: u32,
         pub muted: bool,
+        pub available: bool, // false while its device, app or LAN sender is gone
+    }
+
+    // A saved route whose device, app or LAN sender has not been seen since AudioRouter started.
+    #[derive(Debug, Clone)]
+    pub struct AbsentRouteItem {
+        pub id: u32,
+        pub kind: String, // "physical" | "system" | "app" | "network" | "output"
+        pub name: String,
     }
 
     #[derive(Debug, Clone)]
@@ -54,7 +63,7 @@ pub mod ffi {
 
     #[derive(Debug, Clone)]
     pub struct SourceOption {
-        pub index: u32,
+        pub id: u32,
         pub kind: String,
         pub name: String,
     }
@@ -65,8 +74,9 @@ pub mod ffi {
         pub ip: String,
         pub port: u16,
         pub active: bool,
-        pub state: String, // "idle" | "connecting" | "streaming" | "error"
-        pub error_message: String,
+        // "idle" | "connecting" | "streaming" | "unconfirmed" | "offline" | "error"
+        pub state: String,
+        pub detail: String, // explains any state that is not simply working
     }
 
     #[derive(Debug, Clone)]
@@ -75,10 +85,14 @@ pub mod ffi {
         pub name: String,
         pub volume: u32,
         pub muted: bool,
+        pub solo: bool,
         pub peak_level: f32,
         pub send_state: String,
         pub stream_count: u32,
+        pub live_stream_count: u32, // streams whose receiver is known to be there
         pub inputs: Vec<ChannelInputItem>,
+        pub absent_inputs: Vec<AbsentRouteItem>,
+        pub absent_outputs: Vec<AbsentRouteItem>,
         pub available_sources: Vec<SourceOption>,
         pub channel_sources: Vec<ChannelRefItem>,
         pub available_channel_sources: Vec<ChannelRefItem>,
@@ -117,6 +131,7 @@ pub mod ffi {
         pub outputs: Vec<OutputItem>,
         pub network_latency_ms: u32,
         pub network_running: bool,
+        pub lan_key_set: bool,
         pub block_direct_audio: bool,
         pub blocked_session_count: u32,
         pub vcable: VirtualCableInfo,
@@ -129,14 +144,24 @@ pub mod ffi {
     }
 
     #[derive(Debug, Clone)]
+    pub struct StreamStatItem {
+        pub input_id: u32,
+        pub receiving: bool,
+        pub loss_percent: f32, // over the last 10 seconds
+        pub buffer_ms: f32,    // delay added by the receive buffer
+    }
+
+    #[derive(Debug, Clone)]
     pub struct PollResult {
         pub output_peaks: Vec<PeakReading>,
         pub channel_peaks: Vec<PeakReading>,
         pub input_peaks: Vec<PeakReading>,
+        pub stream_stats: Vec<StreamStatItem>, // filled when poll_devices_and_receivers is set
         pub topology_changed: bool,
         pub sender_states_changed: bool,
         pub receivers_changed: bool,
         pub blocked_session_count: u32,
+        pub refused_sender: String, // filled when poll_devices_and_receivers is set
         pub status_message: String,
     }
 
@@ -154,6 +179,9 @@ pub mod ffi {
 
         fn create_backend() -> UniquePtr<AudioBackend>;
 
+        fn acquire_instance_lock() -> bool;
+        fn show_already_running();
+
         fn init(self: Pin<&mut AudioBackend>) -> InitResult;
         fn shutdown(self: Pin<&mut AudioBackend>);
 
@@ -167,13 +195,18 @@ pub mod ffi {
         fn add_input_to_channel(
             self: Pin<&mut AudioBackend>,
             channel_id: u32,
-            source_index: u32,
+            source_id: u32,
         ) -> ActionResult;
         fn capture_all_sources(self: Pin<&mut AudioBackend>, channel_id: u32) -> ActionResult;
         fn remove_input_from_channel(
             self: Pin<&mut AudioBackend>,
             channel_id: u32,
             input_id: u32,
+        ) -> ActionResult;
+        fn forget_absent_route(
+            self: Pin<&mut AudioBackend>,
+            channel_id: u32,
+            route_id: u32,
         ) -> ActionResult;
 
         fn set_channel_input_volume(
@@ -190,6 +223,7 @@ pub mod ffi {
 
         fn set_channel_volume(self: Pin<&mut AudioBackend>, channel_id: u32, volume_pct: u32);
         fn toggle_channel_mute(self: Pin<&mut AudioBackend>, channel_id: u32) -> ActionResult;
+        fn toggle_channel_solo(self: Pin<&mut AudioBackend>, channel_id: u32) -> ActionResult;
 
         fn add_channel_source(
             self: Pin<&mut AudioBackend>,
@@ -220,6 +254,7 @@ pub mod ffi {
 
         fn rescan_devices(self: Pin<&mut AudioBackend>) -> ActionResult;
         fn set_network_latency_ms(self: Pin<&mut AudioBackend>, ms: u32);
+        fn set_lan_key(self: Pin<&mut AudioBackend>, key: &str) -> ActionResult;
 
         fn vcable_primary_action(self: Pin<&mut AudioBackend>) -> VirtualCableInfo;
         fn vcable_state(self: Pin<&mut AudioBackend>) -> VirtualCableInfo;

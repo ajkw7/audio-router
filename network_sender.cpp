@@ -46,9 +46,13 @@ namespace net {
         SocketHandle send_socket = kInvalidSocket;
         sockaddr_in dest{};
         uint32_t device_id = 0;
+        bool persistent_id = false;
         std::string device_name;
         uint32_t seq = 0;
         std::chrono::steady_clock::time_point start_time;
+        uint64_t last_signed_us = 0;
+        std::mutex key_mutex;
+        std::shared_ptr<const PacketKey> key;
 
         ma_pcm_rb send_rb{};
         bool send_rb_initialized = false;
@@ -134,14 +138,28 @@ namespace net {
             h.channels = kSendChannels;
             h.sample_rate = kSendSampleRate;
             h.device_id = impl->device_id;
+            h.persistent_id = impl->persistent_id;
             h.device_name = impl->device_name;
             h.seq = impl->seq++;
             h.timestamp_us = (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - impl->start_time).count();
             h.frame_count = frame_count;
 
+            std::shared_ptr<const PacketKey> key;
+            {
+                std::lock_guard<std::mutex> lock(impl->key_mutex);
+                key = impl->key;
+            }
+            if (key) {
+                // Receivers refuse a time that they have seen, so two packets never have the same.
+                const auto now = std::chrono::system_clock::now().time_since_epoch();
+                h.timestamp_us = std::max(impl->last_signed_us + 1,
+                    (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(now).count());
+                impl->last_signed_us = h.timestamp_us;
+            }
+
             size_t packet_len = 0;
-            if (EncodeAudioPacketInto(packet_buf.data(), packet_buf.size(), h, samples, &packet_len)) {
+            if (EncodeAudioPacketInto(packet_buf.data(), packet_buf.size(), h, samples, &packet_len, key.get())) {
                 (void)sendto(impl->send_socket, reinterpret_cast<const char*>(packet_buf.data()),
                     (int)packet_len, 0, reinterpret_cast<sockaddr*>(&impl->dest), sizeof(impl->dest));
             }
@@ -160,7 +178,6 @@ namespace net {
                 impl->send_socket = kInvalidSocket;
                 return false;
             }
-            impl->device_id = RandomDeviceId();
             impl->device_name = display_name;
             impl->start_time = std::chrono::steady_clock::now();
             impl->seq = 0;
@@ -266,7 +283,15 @@ namespace net {
         ShutdownSockets();
     }
 
-    bool NetworkSender::StartExternal(const std::string& display_name, const std::string& receiver_override) {
+    uint32_t NetworkSender::NewDeviceId() { return RandomDeviceId(); }
+
+    void NetworkSender::SetKey(std::shared_ptr<const PacketKey> key) {
+        std::lock_guard<std::mutex> lock(impl_->key_mutex);
+        impl_->key = std::move(key);
+    }
+
+    bool NetworkSender::StartExternal(const std::string& display_name, const std::string& receiver_override,
+        uint32_t device_id) {
         if (impl_->running.load()) return true;
         if (impl_->worker_thread.joinable()) impl_->worker_thread.join();
         while (impl_->wake_sem.try_acquire()) {}
@@ -274,6 +299,8 @@ namespace net {
 
         impl_->stop_requested = false;
         impl_->running = true;
+        impl_->persistent_id = device_id != 0;
+        impl_->device_id = device_id != 0 ? device_id : RandomDeviceId();
         SetStatus(impl_.get(), State::Searching, "Looking for a receiver on the LAN\xE2\x80\xA6");
 
         Impl* impl = impl_.get();
@@ -330,6 +357,31 @@ namespace net {
         return impl_->status;
     }
 
+    bool ReceiverPresence::Update(const std::vector<ReceiverInfo>& announced) {
+        State state = state_ == State::Unconfirmed ? State::Unconfirmed : State::Offline;
+        std::string same_name_at;
+        bool needs_key = needs_key_;
+        for (const auto& r : announced) {
+            if (r.ip == ip_ && r.port == port_) {
+                state = State::Online;
+                name_ = r.name;
+                needs_key = r.needs_key;
+                same_name_at.clear();
+                break;
+            }
+            if (same_name_at.empty() && !name_.empty() && r.name == name_) {
+                // Announcements do arrive here, and the one with this name has another address.
+                state = State::Offline;
+                same_name_at = r.ip + ":" + std::to_string(r.port);
+            }
+        }
+        const bool changed = state != state_ || same_name_at != same_name_at_ || needs_key != needs_key_;
+        state_ = state;
+        needs_key_ = needs_key;
+        same_name_at_ = std::move(same_name_at);
+        return changed;
+    }
+
     struct ReceiverScanner::Impl {
         std::atomic<bool> running{ false };
         bool wsa_initialized = false;
@@ -369,7 +421,7 @@ namespace net {
                     std::string key = std::string(ip) + ":" + std::to_string(ann.audio_port);
 
                     std::lock_guard<std::mutex> lock(impl->mutex);
-                    impl->seen[key] = { { ann.receiver_name, ip, ann.audio_port },
+                    impl->seen[key] = { { ann.receiver_name, ip, ann.audio_port, ann.needs_key },
                         std::chrono::steady_clock::now() };
                 }
             }

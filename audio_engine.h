@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -25,7 +26,12 @@
 #pragma GCC diagnostic pop
 #endif
 
+namespace config { class RouterStateJournal; }
+namespace net { class PacketKey; }
+
 namespace audio {
+
+    constexpr float kMaxGain = 2.0f; // every volume control goes up to 200%
 
     enum class ChannelType {
         BuiltinSpeaker,
@@ -62,6 +68,7 @@ namespace audio {
         std::string address;
         uint32_t sample_rate = 0;
         uint32_t channels = 0;
+        bool persistent_id = false; // device_id survives a restart of the sender
     };
 
     class AudioEngine;
@@ -107,6 +114,7 @@ namespace audio {
         bool Init();
         void Shutdown();
 
+        // These three may be called from any thread between Init and Shutdown.
         std::vector<DeviceInfo> EnumerateCaptureDevices();
         std::vector<DeviceInfo> EnumeratePlaybackDevices();
         std::vector<AppInfo> EnumerateRunningApps();
@@ -132,6 +140,8 @@ namespace audio {
             float peak_level;
             float volume;
             bool muted;
+            uint32_t network_device_id = 0; // network inputs only
+            bool persistent_id = false;
         };
         std::vector<InputSnapshot> Inputs();
 
@@ -142,6 +152,10 @@ namespace audio {
         bool RemoveInputFromChannel(uint32_t channel_id, uint32_t input_id);
         void SetChannelVolume(uint32_t channel_id, float volume);
         void SetChannelMuted(uint32_t channel_id, bool muted);
+        // While any channel is soloed, outputs and LAN streams get only soloed channels and what is
+        // mixed from them. Channels that feed a soloed one are still heard through it. Mute wins:
+        // a channel that is both is silent, and still silences the others.
+        void SetChannelSolo(uint32_t channel_id, bool solo);
 
         void SetChannelInputVolume(uint32_t channel_id, uint32_t input_id, float volume);
         float ChannelInputVolume(uint32_t channel_id, uint32_t input_id);
@@ -164,6 +178,7 @@ namespace audio {
             float peak_level;
             float volume;
             bool muted;
+            bool solo;
         };
         std::vector<ChannelSnapshot> Channels();
 
@@ -204,16 +219,36 @@ namespace audio {
         bool BlockDirectAudio() const;
         uint32_t BlockedSessionCount() const;
 
+        // Keeps Router-Only Mode changes in the file at `path`, and first undoes those left behind
+        // by a run that did not exit cleanly. Returns true if anything was undone.
+        bool RecoverRouterState(const std::string& path);
+        // True while another running AudioRouter owns the Router-Only Mode state.
+        bool RouterStateLocked() const;
+
         static constexpr uint16_t kDefaultNetworkAudioPort = 47991;
         static constexpr uint16_t kDefaultNetworkDiscoveryPort = 47990;
 
         bool StartNetworkServer(const std::string& receiver_name,
             uint16_t audio_port = kDefaultNetworkAudioPort,
-            uint16_t discovery_port = kDefaultNetworkDiscoveryPort);
+            uint16_t discovery_port = kDefaultNetworkDiscoveryPort,
+            bool loopback_only = false);
         void StopNetworkServer();
+        // With a key, only audio signed with it is accepted.
+        void SetNetworkKey(std::shared_ptr<const net::PacketKey> key);
+        // Whose audio was refused in the last seconds and why, or empty.
+        std::string RefusedNetworkSender() const;
         bool NetworkServerRunning() const;
         uint32_t NetworkServerInstanceId() const;
         std::vector<NetworkSenderInfo> EnumerateNetworkSenders();
+
+        struct StreamStats {
+            uint32_t input_id = 0;
+            bool receiving = false;     // a packet came in the last 2 seconds
+            float loss_percent = 0.0f;  // packets that did not come, or too late, in the last 10 seconds
+            float buffer_ms = 0.0f;     // audio waiting in the receive buffer; excludes the network
+        };
+        // One entry for each network input.
+        std::vector<StreamStats> NetworkStreamStats();
 
         static std::string DefaultNetworkDeviceName();
 
@@ -226,6 +261,7 @@ namespace audio {
         struct DeviceChangeReport {
             bool changed = false;
             std::string status_message;
+            bool devices_scanned = false; // an audio endpoint was added, removed or changed
         };
         DeviceChangeReport PollDeviceChanges();
         void MarkTopologyDirty();
@@ -243,6 +279,7 @@ namespace audio {
         friend class Output;
         friend class Channel;
 
+        std::vector<DeviceInfo> EnumerateDevices(ma_device_type type);
         static ChannelType ClassifyDevice(const char* name);
         bool WouldCreateChannelCycleLocked(uint32_t source_channel_id, uint32_t target_channel_id) const;
         void StartMixerThreadIfNeeded();
@@ -253,6 +290,7 @@ namespace audio {
 
 #ifdef _WIN32
         bool EnableVirtualCableWindows();
+        void RetryPendingUnmutes();
 #elif defined(__APPLE__)
         bool EnableVirtualCableMac();
 #elif defined(__linux__)
@@ -285,8 +323,11 @@ namespace audio {
         std::atomic<bool> endpoints_changed_{ false };
 
         std::shared_ptr<NetworkServerImpl> network_server_;
+        std::shared_ptr<const net::PacketKey> network_key_;
         std::shared_ptr<PlatformWatcherImpl> platform_watcher_;
         std::shared_ptr<SessionBlockerImpl> session_blocker_;
+        std::shared_ptr<config::RouterStateJournal> router_journal_;
+        std::chrono::steady_clock::time_point next_unmute_retry_{};
         bool vcable_auto_enabled_ = false;
 
         bool auto_start_mixer_thread_ = true;
@@ -295,7 +336,6 @@ namespace audio {
         std::vector<float> mixer_channel_scratch_;
 
         bool virtual_cable_active_ = false;
-        std::string virtual_cable_previous_default_;
         int virtual_cable_module_index_ = -1;
     };
 

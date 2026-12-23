@@ -13,6 +13,8 @@
 #include <unistd.h>
 #endif
 
+#include "net_protocol.h"
+
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -55,10 +57,10 @@ namespace net {
         return socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     }
 
-    inline bool BindSocket(SocketHandle s, uint16_t port) {
+    inline bool BindSocket(SocketHandle s, uint16_t port, bool loopback_only = false) {
         sockaddr_in addr{};
         addr.sin_family = AF_INET;
-        addr.sin_addr.s_addr = INADDR_ANY;
+        addr.sin_addr.s_addr = htonl(loopback_only ? INADDR_LOOPBACK : INADDR_ANY);
         addr.sin_port = htons(port);
         return bind(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0;
     }
@@ -100,6 +102,14 @@ namespace net {
         char buf[INET_ADDRSTRLEN] = {};
         inet_ntop(AF_INET, &addr.sin_addr, buf, sizeof(buf));
         return std::string(buf) + ":" + std::to_string(ntohs(addr.sin_port));
+    }
+
+    inline sockaddr_in LoopbackAddress(uint16_t port) {
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = htons(port);
+        return addr;
     }
 
     inline sockaddr_in BroadcastAddress(uint16_t port) {
@@ -154,12 +164,18 @@ namespace net {
 
     inline std::string LocalDeviceName(const char* fallback = "AudioRouter") {
 #ifdef _WIN32
-        char buf[64] = {};
-        DWORD size = sizeof(buf);
-        if (GetComputerNameA(buf, &size)) return std::string(buf);
+        // The ANSI variant returns code-page bytes, which are not valid UTF-8.
+        wchar_t wide[MAX_COMPUTERNAME_LENGTH + 1] = {};
+        DWORD size = MAX_COMPUTERNAME_LENGTH + 1;
+        if (GetComputerNameW(wide, &size) && size > 0) {
+            char buf[(MAX_COMPUTERNAME_LENGTH + 1) * 3 + 1] = {};
+            int len = WideCharToMultiByte(CP_UTF8, 0, wide, (int)size, buf, sizeof(buf) - 1,
+                nullptr, nullptr);
+            if (len > 0) return std::string(buf, (size_t)len);
+        }
 #else
         char buf[64] = {};
-        if (gethostname(buf, sizeof(buf)) == 0) return std::string(buf);
+        if (gethostname(buf, sizeof(buf) - 1) == 0) return detail::SanitizeUtf8(buf);
 #endif
         return fallback;
     }

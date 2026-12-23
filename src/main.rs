@@ -12,6 +12,12 @@ use iced::{window, Font, Size};
 const INTER_FONT_BYTES: &[u8] = include_bytes!("../ui/fonts/Inter-Variable.ttf");
 
 fn main() -> iced::Result {
+    // Before anything reads the settings or touches the audio devices.
+    if !ffi::ffi::acquire_instance_lock() {
+        ffi::ffi::show_already_running();
+        return Ok(());
+    }
+
     iced::application(
         AudioRouterApp::boot,
         AudioRouterApp::update,

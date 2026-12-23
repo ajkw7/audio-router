@@ -67,7 +67,8 @@ pub fn send_state_color(state: &str) -> Color {
     match state {
         "streaming" => SIGNAL_GREEN,
         "connecting" => CONNECTING_VIOLET,
-        "error" => DANGER_RED,
+        "unconfirmed" => METER_AMBER,
+        "offline" | "error" => DANGER_RED,
         _ => BORDER_CARD,
     }
 }
@@ -275,6 +276,29 @@ pub fn segmented_button(active: bool) -> impl Fn(&Theme, button::Status) -> butt
             },
             ..Default::default()
         }
+    }
+}
+
+/// Red while muted, amber above 100%.
+pub fn volume_color(volume: u32, muted: bool) -> Color {
+    if muted {
+        DANGER_RED
+    } else if volume > 100 {
+        METER_AMBER
+    } else {
+        TEXT_SECONDARY
+    }
+}
+
+pub fn solo_button(solo: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |theme: &Theme, status: button::Status| {
+        let mut style = mute_button(false)(theme, status);
+        if solo {
+            style.background = Some(Background::Color(with_alpha(METER_AMBER, 0.18)));
+            style.text_color = METER_AMBER;
+            style.border.color = with_alpha(METER_AMBER, 0.5);
+        }
+        style
     }
 }
 
