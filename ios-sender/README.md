@@ -17,9 +17,11 @@ Captures the iPhone microphone and streams it to an `AudioRouter` receiver on th
 
 5. Connect your iPhone, select it as the run target, click **Run**, and allow microphone and local-network permissions.
 
-## Usage and Limits
+## Usage
 
 - `AudioRouter.exe` must be running on the same Wi-Fi subnet (UDP broadcast discovery does not cross routers, VLANs, or guest isolation).
 - Starts capturing and searching automatically (~1 s to connect), then appears in the desktop app's source list (streaming 48 kHz stereo `s16le` over UDP at ~1.5 Mbit/s); screen lock does not interrupt streaming.
+- If the receiver is not found, for example because it is on another subnet, type its IPv4 address and tap **Connect**. It is used until you tap **Stop** and is not saved. The audio port is always `47991`.
+- If the receiver has a LAN key, type the same key and tap **Set**. It is saved in the app's settings, not in the keychain. Tap **Set** with an empty field to remove it. The phone's clock may differ from the receiver's by at most 5 minutes.
+- A phone call or Siri pauses the stream, and it continues afterwards. Plugging in or removing a headset or microphone restarts the capture on the new device. Discovery errors are shown under the status.
 - Free Personal Team certificates expire every 7 days and require rebuilding from Xcode (a \$99/year Apple Developer account removes this limit).
-- **Build status**: Not yet compiled or tested with Xcode. Likely Swift API spots to check if compilation fails: `AVAudioConverter.convert(to:error:withInputFrom:)` closure signature in `AudioStreamer.handleCaptured`, and `NWEndpoint.Host` `.ipv4`/`.ipv6` cases in `DiscoveryClient.remoteIP`.

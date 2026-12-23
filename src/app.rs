@@ -28,6 +28,9 @@ impl ViewMode {
     }
 }
 
+/// As `kMinLanKeyLen` in `net_auth.h`.
+const MIN_LAN_KEY_LEN: usize = 8;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Modal {
     VirtualCable,
@@ -36,7 +39,7 @@ pub enum Modal {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceChoice {
-    pub index: u32,
+    pub id: u32,
     pub label: String,
 }
 
@@ -83,11 +86,13 @@ pub enum Message {
     AddSourceToChannel(u32, SourceChoice),
     CaptureAllSources(u32),
     RemoveInputFromChannel(u32, u32),
+    ForgetAbsentRoute(u32, u32),
     ChannelInputVolumeChanged(u32, u32, u32),
     ToggleChannelInputMute(u32, u32),
 
     ChannelVolumeChanged(u32, u32),
     ToggleChannelMute(u32),
+    ToggleChannelSolo(u32),
 
     AddChannelSource(u32, ChannelChoice),
     RemoveChannelSource(u32, u32),
@@ -98,6 +103,9 @@ pub enum Message {
     ToggleOutputMute(u32),
 
     NetworkLatencyChanged(u32),
+    LanKeyInputChanged(String),
+    LanKeyApply,
+    LanKeyRemove,
     VirtualCablePrimary,
     VirtualCableRecheck,
     ToggleBlockDirectAudio,
@@ -139,6 +147,9 @@ pub struct AudioRouterApp {
     active_modal: Option<Modal>,
     open_stream_drawer: Option<u32>,
     manual_stream_input: String,
+    lan_key_input: String,
+    /// Whose LAN audio is being refused, and why.
+    refused_sender: String,
     editing_channel: Option<(u32, String)>,
 
     smoothed_output_vu: HashMap<u32, f32>,
@@ -146,6 +157,7 @@ pub struct AudioRouterApp {
     smoothed_channel_vu: HashMap<u32, f32>,
     peak_channel_vu: HashMap<u32, f32>,
     smoothed_input_vu: HashMap<u32, f32>,
+    stream_stats: HashMap<u32, ffi::StreamStatItem>,
 
     node_positions: HashMap<String, (f32, f32)>,
     graph_pan: Point,
@@ -184,6 +196,59 @@ pub fn parse_stream_target(raw: &str) -> Result<(String, u16), String> {
         .parse()
         .map_err(|_| format!("Invalid IPv4 address \"{ip_part}\"."))?;
     Ok((ip.to_string(), port))
+}
+
+const APP_CAPTURE_NOTE: &str = "Capturing a single app works on Windows only.";
+
+fn source_kinds(app_capture: bool) -> &'static str {
+    if app_capture {
+        "mic, app, or network stream"
+    } else {
+        "mic or network stream"
+    }
+}
+
+fn stream_button_label(state: &str, live: u32, total: u32) -> String {
+    match state {
+        "streaming" if live < total => format!("Live · {live} of {total}"),
+        "streaming" if total > 1 => format!("Live · {total}"),
+        "streaming" => "Live".to_string(),
+        "connecting" => "Connecting…".to_string(),
+        "unconfirmed" => "Not confirmed".to_string(),
+        "offline" => "No receiver".to_string(),
+        "error" => "Retry".to_string(),
+        _ => "Stream".to_string(),
+    }
+}
+
+fn receiver_state_label(state: &str, detail: &str) -> String {
+    match state {
+        "streaming" => "Streaming".to_string(),
+        "connecting" => "Connecting…".to_string(),
+        _ if !detail.is_empty() => detail.to_string(),
+        _ => "Error".to_string(),
+    }
+}
+
+/// Nodes for absent things have negative ids, which graph edges carry as `u32`.
+fn absent_route_from_edge(remove_kind: &str, a: u32, b: u32) -> Option<(u32, u32)> {
+    let route_id = |node: u32| (node as i32).unsigned_abs();
+    match remove_kind {
+        "absent-input" => Some((b, route_id(a))),
+        "absent-output" => Some((a, route_id(b))),
+        _ => None,
+    }
+}
+
+/// Only what the receiver can measure: the time in the network is not known.
+fn stream_stats_label(stats: Option<&ffi::StreamStatItem>) -> String {
+    match stats {
+        Some(s) if s.receiving => format!(
+            "Loss {:.1}% · Buffer {:.0} ms",
+            s.loss_percent, s.buffer_ms
+        ),
+        _ => "No packets arriving".to_string(),
+    }
 }
 
 fn rename_input_id() -> iced::widget::Id {
@@ -229,12 +294,15 @@ impl AudioRouterApp {
             active_modal: None,
             open_stream_drawer: None,
             manual_stream_input: String::new(),
+            lan_key_input: String::new(),
+            refused_sender: String::new(),
             editing_channel: None,
             smoothed_output_vu: HashMap::new(),
             peak_output_vu: HashMap::new(),
             smoothed_channel_vu: HashMap::new(),
             peak_channel_vu: HashMap::new(),
             smoothed_input_vu: HashMap::new(),
+            stream_stats: HashMap::new(),
             node_positions,
             graph_pan: Point::ORIGIN,
             graph_pan_anim: None,
@@ -349,6 +417,55 @@ impl AudioRouterApp {
         pos
     }
 
+    /// Returns false if the node is already there because another channel uses the same thing.
+    fn push_absent_node(
+        &mut self,
+        nodes: &mut Vec<GraphNode>,
+        kind: NodeKind,
+        route: &ffi::AbsentRouteItem,
+        row: usize,
+    ) -> bool {
+        let id = -(route.id as i32);
+        if nodes.iter().any(|n| n.kind == kind && n.id == id) {
+            return false;
+        }
+        let (mut key, column, (badge, tint)) = if kind == NodeKind::Output {
+            (
+                format!("output:{}", route.name),
+                2,
+                theme::output_badge_and_tint("unknown"),
+            )
+        } else {
+            (
+                format!("source:{}:{}", route.kind, route.name),
+                0,
+                theme::source_badge_and_tint(&route.kind, "unknown"),
+            )
+        };
+        // Present but not attached yet: do not draw both nodes in one place.
+        if nodes.iter().any(|n| n.pos_key == key) {
+            key = format!("absent:{key}");
+        }
+        let (x, y) = self.position_for(&key, None, column, row);
+        nodes.push(GraphNode {
+            kind,
+            id,
+            pos_key: key,
+            badge,
+            name: route.name.clone(),
+            tint,
+            x,
+            y,
+            pending: true,
+            absent: true,
+            volume: 100,
+            muted: false,
+            solo: false,
+            vu_level: 0.0,
+        });
+        true
+    }
+
     fn rebuild_graph_cache(&mut self) {
         let inputs = self.snapshot.inputs.clone();
         let pending = self.snapshot.pending_sources.clone();
@@ -376,8 +493,10 @@ impl AudioRouterApp {
                 x,
                 y,
                 pending: false,
+                absent: false,
                 volume: inp.volume,
                 muted: inp.muted,
+                solo: false,
                 vu_level: vu,
             });
         }
@@ -399,10 +518,26 @@ impl AudioRouterApp {
                 x,
                 y,
                 pending: true,
+                absent: false,
                 volume: 100,
                 muted: false,
+                solo: false,
                 vu_level: 0.0,
             });
+        }
+
+        let mut output_row = outputs.len();
+        for ch in &channels {
+            for route in &ch.absent_inputs {
+                if self.push_absent_node(&mut nodes, NodeKind::Input, route, row) {
+                    row += 1;
+                }
+            }
+            for route in &ch.absent_outputs {
+                if self.push_absent_node(&mut nodes, NodeKind::Output, route, output_row) {
+                    output_row += 1;
+                }
+            }
         }
 
         for (i, ch) in channels.iter().enumerate() {
@@ -423,8 +558,10 @@ impl AudioRouterApp {
                 x,
                 y,
                 pending: false,
+                absent: false,
                 volume: ch.volume,
                 muted: ch.muted,
+                solo: ch.solo,
                 vu_level: vu,
             });
         }
@@ -449,8 +586,10 @@ impl AudioRouterApp {
                 x,
                 y,
                 pending: false,
+                absent: false,
                 volume: out.volume,
                 muted: out.muted,
+                solo: false,
                 vu_level: vu,
             });
         }
@@ -507,6 +646,43 @@ impl AudioRouterApp {
                 }
             }
             let _ = ch_vu;
+
+            for route in &ch.absent_inputs {
+                let node = -(route.id as i32);
+                if let (Some((x1, y1)), Some((x2, y2))) = (
+                    find_port(PortKind::Input, node),
+                    find_port(PortKind::ChannelIn, ch.id as i32),
+                ) {
+                    edges.push(GraphEdge {
+                        remove_kind: "absent-input",
+                        a: node as u32,
+                        b: ch.id,
+                        x1,
+                        y1,
+                        x2,
+                        y2,
+                        active: false,
+                    });
+                }
+            }
+            for route in &ch.absent_outputs {
+                let node = -(route.id as i32);
+                if let (Some((x1, y1)), Some((x2, y2))) = (
+                    find_port(PortKind::ChannelOut, ch.id as i32),
+                    find_port(PortKind::Output, node),
+                ) {
+                    edges.push(GraphEdge {
+                        remove_kind: "absent-output",
+                        a: ch.id,
+                        b: node as u32,
+                        x1,
+                        y1,
+                        x2,
+                        y2,
+                        active: false,
+                    });
+                }
+            }
         }
 
         for out in &outputs {
@@ -547,6 +723,13 @@ impl AudioRouterApp {
                     self.status_text = poll.status_message;
                 }
                 self.snapshot.blocked_session_count = poll.blocked_session_count;
+                if poll_slow {
+                    self.stream_stats = poll
+                        .stream_stats
+                        .iter()
+                        .map(|s| (s.input_id, s.clone()))
+                        .collect();
+                }
 
                 for r in &poll.output_peaks {
                     let prev = self.smoothed_output_vu.get(&r.id).copied().unwrap_or(0.0);
@@ -568,6 +751,10 @@ impl AudioRouterApp {
                     let prev = self.smoothed_input_vu.get(&r.id).copied().unwrap_or(0.0);
                     let (next, _) = smooth_vu_step(prev, 0.0, r.peak_level);
                     self.smoothed_input_vu.insert(r.id, next);
+                }
+
+                if poll_slow {
+                    self.refused_sender = poll.refused_sender;
                 }
 
                 if poll.topology_changed || poll.sender_states_changed || poll.receivers_changed {
@@ -672,6 +859,7 @@ impl AudioRouterApp {
 
             Message::CloseModal => {
                 self.active_modal = None;
+                self.lan_key_input.clear();
             }
 
             Message::EscapePressed => {
@@ -766,7 +954,7 @@ impl AudioRouterApp {
                 let res = self
                     .backend
                     .pin_mut()
-                    .add_input_to_channel(cid, choice.index);
+                    .add_input_to_channel(cid, choice.id);
                 self.apply_action(res, true);
             }
 
@@ -777,6 +965,11 @@ impl AudioRouterApp {
 
             Message::RemoveInputFromChannel(cid, iid) => {
                 let res = self.backend.pin_mut().remove_input_from_channel(cid, iid);
+                self.apply_action(res, true);
+            }
+
+            Message::ForgetAbsentRoute(cid, route_id) => {
+                let res = self.backend.pin_mut().forget_absent_route(cid, route_id);
                 self.apply_action(res, true);
             }
 
@@ -814,6 +1007,11 @@ impl AudioRouterApp {
 
             Message::ToggleChannelMute(cid) => {
                 let res = self.backend.pin_mut().toggle_channel_mute(cid);
+                self.apply_action(res, true);
+            }
+
+            Message::ToggleChannelSolo(cid) => {
+                let res = self.backend.pin_mut().toggle_channel_solo(cid);
                 self.apply_action(res, true);
             }
 
@@ -869,6 +1067,25 @@ impl AudioRouterApp {
                 self.mark_dirty();
             }
 
+            Message::LanKeyInputChanged(key) => self.lan_key_input = key,
+
+            Message::LanKeyApply => {
+                if self.lan_key_input.len() >= MIN_LAN_KEY_LEN {
+                    let res = self.backend.pin_mut().set_lan_key(&self.lan_key_input);
+                    if res.ok {
+                        self.lan_key_input.clear();
+                        self.refused_sender.clear();
+                    }
+                    self.apply_action(res, true);
+                }
+            }
+
+            Message::LanKeyRemove => {
+                let res = self.backend.pin_mut().set_lan_key("");
+                self.refused_sender.clear();
+                self.apply_action(res, true);
+            }
+
             Message::VirtualCablePrimary => {
                 self.snapshot.vcable = self.backend.pin_mut().vcable_primary_action();
                 self.refresh_snapshot();
@@ -900,8 +1117,10 @@ impl AudioRouterApp {
                     };
                     for e in &mut self.graph_edges {
                         let (pk1, pk2) = match e.remove_kind {
-                            "input-channel" => (PortKind::Input, PortKind::ChannelIn),
-                            "channel-output" => (PortKind::ChannelOut, PortKind::Output),
+                            "input-channel" | "absent-input" => {
+                                (PortKind::Input, PortKind::ChannelIn)
+                            }
+                            "channel-output" | "absent-output" => (PortKind::ChannelOut, PortKind::Output),
                             _ => (PortKind::ChannelOut, PortKind::ChannelIn),
                         };
                         if let (Some((x1, y1)), Some((x2, y2))) =
@@ -928,6 +1147,12 @@ impl AudioRouterApp {
                     to_kind,
                     to_id,
                 } => {
+                    let absent = |id: i32| self.graph_nodes.iter().any(|n| n.absent && n.id == id);
+                    if absent(from_id) || absent(to_id) {
+                        self.status_text =
+                            "That device, app or sender isn't available right now.".to_string();
+                        return Task::none();
+                    }
                     let res = self.backend.pin_mut().graph_connect_ports(
                         from_kind.as_str(),
                         from_id,
@@ -938,7 +1163,12 @@ impl AudioRouterApp {
                 }
 
                 GraphEvent::DisconnectEdge { remove_kind, a, b } => {
-                    let res = self.backend.pin_mut().graph_disconnect(remove_kind, a, b);
+                    let res = match absent_route_from_edge(remove_kind, a, b) {
+                        Some((cid, route)) => {
+                            self.backend.pin_mut().forget_absent_route(cid, route)
+                        }
+                        None => self.backend.pin_mut().graph_disconnect(remove_kind, a, b),
+                    };
                     self.apply_action(res, true);
                 }
 
@@ -988,6 +1218,11 @@ impl AudioRouterApp {
                     self.apply_action(res, true);
                 }
 
+                GraphEvent::ToggleSolo { id } => {
+                    let res = self.backend.pin_mut().toggle_channel_solo(id);
+                    self.apply_action(res, true);
+                }
+
                 GraphEvent::RemoveChannel { id } => {
                     if self.open_stream_drawer == Some(id) {
                         self.open_stream_drawer = None;
@@ -1010,6 +1245,13 @@ impl AudioRouterApp {
                 for p in &self.snapshot.pending_sources {
                     input_keys.push(format!("source:{}:{}", p.kind, p.name));
                 }
+                let absent_keys = |kind: NodeKind| {
+                    self.graph_nodes
+                        .iter()
+                        .filter(move |n| n.absent && n.kind == kind)
+                        .map(|n| n.pos_key.clone())
+                };
+                input_keys.extend(absent_keys(NodeKind::Input));
                 let channel_keys: Vec<String> = self
                     .snapshot
                     .channels
@@ -1021,6 +1263,7 @@ impl AudioRouterApp {
                     .outputs
                     .iter()
                     .map(|o| format!("output:{}", o.name))
+                    .chain(absent_keys(NodeKind::Output))
                     .collect();
                 let fresh = graph::auto_layout_positions(&input_keys, &channel_keys, &output_keys);
                 for (k, pos) in fresh {
@@ -1228,7 +1471,7 @@ impl AudioRouterApp {
             container(
                 column![
                     text("No channels yet").size(14).color(theme::TEXT_PRIMARY),
-                    text("Create a channel bus to mix mics, apps, or network streams.")
+                    text("Create a channel bus to mix your audio sources.")
                         .size(12)
                         .color(theme::TEXT_MUTED),
                     button(text("+ Create First Channel").size(12))
@@ -1349,13 +1592,8 @@ impl AudioRouterApp {
                 .into(),
         };
 
-        let stream_label = match ch.send_state.as_str() {
-            "streaming" if ch.stream_count > 1 => format!("Live · {}", ch.stream_count),
-            "streaming" => "Live".to_string(),
-            "connecting" => "Connecting…".to_string(),
-            "error" => "Retry".to_string(),
-            _ => "Stream".to_string(),
-        };
+        let stream_label =
+            stream_button_label(&ch.send_state, ch.live_stream_count, ch.stream_count);
         let drawer_open = self.open_stream_drawer == Some(ch.id);
 
         let header = row![
@@ -1385,9 +1623,14 @@ impl AudioRouterApp {
                 .padding([4, 8])
                 .style(theme::mute_button(ch.muted))
                 .on_press(Message::ToggleChannelMute(ch.id)),
-            slider(0..=100, ch.volume, move |v| {
+            button(text("S").size(11))
+                .padding([4, 8])
+                .style(theme::solo_button(ch.solo))
+                .on_press(Message::ToggleChannelSolo(ch.id)),
+            slider(0..=graph::MAX_VOLUME, ch.volume, move |v| {
                 Message::ChannelVolumeChanged(ch.id, v)
             })
+            .default(100u32)
             .width(Length::Fill)
             .style(theme::studio_slider),
             text(if ch.muted {
@@ -1396,11 +1639,7 @@ impl AudioRouterApp {
                 format!("{}%", ch.volume)
             })
             .size(11)
-            .color(if ch.muted {
-                theme::DANGER_RED
-            } else {
-                theme::TEXT_SECONDARY
-            })
+            .color(theme::volume_color(ch.volume, ch.muted))
             .width(Length::Fixed(42.0)),
         ]
         .spacing(10)
@@ -1435,12 +1674,7 @@ impl AudioRouterApp {
                     let ip = r.ip.clone();
                     let port = r.port;
                     let state_txt = if r.active {
-                        match r.state.as_str() {
-                            "streaming" => "Streaming".to_string(),
-                            "error" if !r.error_message.is_empty() => r.error_message.clone(),
-                            "error" => "Error".to_string(),
-                            _ => "Connecting…".to_string(),
-                        }
+                        receiver_state_label(&r.state, &r.detail)
                     } else {
                         "Idle".to_string()
                     };
@@ -1508,12 +1742,15 @@ impl AudioRouterApp {
         }
 
         // Inputs section
-        if ch.inputs.is_empty() {
+        if ch.inputs.is_empty() && ch.absent_inputs.is_empty() {
             content = content.push(
                 container(
-                    text("No sources routed here — pick a mic, app, or network stream below.")
-                        .size(12)
-                        .color(theme::TEXT_MUTED),
+                    text(format!(
+                        "No sources routed here — pick a {} below.",
+                        source_kinds(cfg!(windows))
+                    ))
+                    .size(12)
+                    .color(theme::TEXT_MUTED),
                 )
                 .padding(10)
                 .width(Length::Fill)
@@ -1526,6 +1763,11 @@ impl AudioRouterApp {
                 let iid = inp.input_id;
                 let cid = ch.id;
                 let in_vu = self.smoothed_input_vu.get(&iid).copied().unwrap_or(0.0);
+                let stats = (inp.kind == "network").then(|| {
+                    text(stream_stats_label(self.stream_stats.get(&iid)))
+                        .size(10)
+                        .color(theme::TEXT_MUTED)
+                });
                 strips = strips.push(
                     container(
                         column![
@@ -1533,15 +1775,23 @@ impl AudioRouterApp {
                                 widgets::category_badge(badge, tint),
                                 text(&inp.name)
                                     .size(12)
-                                    .color(theme::TEXT_PRIMARY)
+                                    .color(if inp.available {
+                                        theme::TEXT_PRIMARY
+                                    } else {
+                                        theme::TEXT_MUTED
+                                    })
                                     .width(Length::Fill),
+                                text(if inp.available { "" } else { "Unavailable" })
+                                    .size(10)
+                                    .color(theme::METER_AMBER),
                                 button(text("M").size(10))
                                     .padding([3, 7])
                                     .style(theme::mute_button(inp.muted))
                                     .on_press(Message::ToggleChannelInputMute(cid, iid)),
-                                slider(0..=100, inp.volume, move |v| {
+                                slider(0..=graph::MAX_VOLUME, inp.volume, move |v| {
                                     Message::ChannelInputVolumeChanged(cid, iid, v)
                                 })
+                                .default(100u32)
                                 .width(Length::Fixed(72.0))
                                 .style(theme::studio_slider),
                                 text(if inp.muted {
@@ -1550,11 +1800,7 @@ impl AudioRouterApp {
                                     format!("{}%", inp.volume)
                                 })
                                 .size(10)
-                                .color(if inp.muted {
-                                    theme::DANGER_RED
-                                } else {
-                                    theme::TEXT_SECONDARY
-                                })
+                                .color(theme::volume_color(inp.volume, inp.muted))
                                 .width(Length::Fixed(32.0)),
                                 button(text("×").size(13))
                                     .padding([2, 6])
@@ -1565,6 +1811,7 @@ impl AudioRouterApp {
                             .align_y(Alignment::Center),
                             widgets::vu_meter(in_vu, 0.0, Length::Fill, 3.0),
                         ]
+                        .push(stats)
                         .spacing(5),
                     )
                     .padding([6, 10])
@@ -1572,7 +1819,21 @@ impl AudioRouterApp {
                     .style(theme::well_style),
                 );
             }
+            for route in &ch.absent_inputs {
+                let (badge, tint) = theme::source_badge_and_tint(&route.kind, "unknown");
+                strips = strips.push(absent_route_row(ch.id, route, badge, tint));
+            }
             content = content.push(strips);
+        }
+
+        if !ch.absent_outputs.is_empty() {
+            let mut rows =
+                column![text("SAVED OUTPUTS").size(10).color(theme::TEXT_MUTED)].spacing(6);
+            for route in &ch.absent_outputs {
+                let (badge, tint) = theme::output_badge_and_tint("unknown");
+                rows = rows.push(absent_route_row(ch.id, route, badge, tint));
+            }
+            content = content.push(rows);
         }
 
         if !ch.available_sources.is_empty() {
@@ -1580,7 +1841,7 @@ impl AudioRouterApp {
                 .available_sources
                 .iter()
                 .map(|s| SourceChoice {
-                    index: s.index,
+                    id: s.id,
                     label: format!("[{}] {}", s.kind.to_uppercase(), s.name),
                 })
                 .collect();
@@ -1608,6 +1869,10 @@ impl AudioRouterApp {
                 );
             }
             content = content.push(add_row);
+        }
+
+        if !cfg!(windows) {
+            content = content.push(text(APP_CAPTURE_NOTE).size(11).color(theme::TEXT_MUTED));
         }
 
         // Channel-to-channel bus routing
@@ -1692,7 +1957,7 @@ impl AudioRouterApp {
                 .size(14)
                 .color(theme::TEXT_PRIMARY)
                 .width(Length::Fill),
-            text(if out.running { "● Active" } else { "○ Idle" })
+            text(if out.running { "● Active" } else { "○ Unavailable" })
                 .size(11)
                 .color(status_col),
         ]
@@ -1774,9 +2039,10 @@ impl AudioRouterApp {
                 .padding([5, 9])
                 .style(theme::mute_button(out.muted))
                 .on_press(Message::ToggleOutputMute(oid)),
-            slider(0..=100, out.volume, move |v| {
+            slider(0..=graph::MAX_VOLUME, out.volume, move |v| {
                 Message::OutputVolumeChanged(oid, v)
             })
+            .default(100u32)
             .width(Length::Fill)
             .style(theme::studio_slider),
             text(if out.muted {
@@ -1785,11 +2051,7 @@ impl AudioRouterApp {
                 format!("{}%", out.volume)
             })
             .size(11)
-            .color(if out.muted {
-                theme::DANGER_RED
-            } else {
-                theme::TEXT_SECONDARY
-            })
+            .color(theme::volume_color(out.volume, out.muted))
             .width(Length::Fixed(44.0)),
         ]
         .spacing(10)
@@ -1939,6 +2201,65 @@ impl AudioRouterApp {
             .into()
     }
 
+    fn view_lan_key(&self) -> Element<'_, Message> {
+        let is_set = self.snapshot.lan_key_set;
+        let state = if is_set {
+            "On: only senders with the same key are accepted"
+        } else {
+            "Off: audio from anyone on the network is accepted"
+        };
+        let mut entry = row![
+            text_input(
+                if is_set { "New key" } else { "At least 8 characters" },
+                &self.lan_key_input
+            )
+            .secure(true)
+            .on_input(Message::LanKeyInputChanged)
+            .on_submit(Message::LanKeyApply)
+            .size(12)
+            .width(Length::Fill)
+            .style(theme::studio_text_input),
+            button(text("Set key").size(11))
+                .padding([5, 11])
+                .style(theme::segmented_button(false))
+                .on_press_maybe(
+                    (self.lan_key_input.len() >= MIN_LAN_KEY_LEN).then_some(Message::LanKeyApply)
+                ),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+        if is_set {
+            entry = entry.push(
+                button(text("Remove").size(11))
+                    .padding([5, 11])
+                    .style(theme::segmented_button(false))
+                    .on_press(Message::LanKeyRemove),
+            );
+        }
+        let mut col = column![
+            row![
+                text("LAN Key").size(12).color(theme::TEXT_SECONDARY),
+                Space::new().width(Length::Fill),
+                text(state).size(11).color(theme::TEXT_MUTED),
+            ]
+            .align_y(Alignment::Center),
+            entry,
+        ]
+        .spacing(8);
+        if !self.refused_sender.is_empty() {
+            col = col.push(
+                text(&self.refused_sender)
+                    .size(11)
+                    .color(theme::DANGER_RED),
+            );
+        }
+        container(col)
+            .padding(14)
+            .width(Length::Fill)
+            .style(theme::well_style)
+            .into()
+    }
+
     fn view_settings_modal(&self) -> Element<'_, Message> {
         let ms = self.snapshot.network_latency_ms;
         let presets = row![
@@ -1997,6 +2318,7 @@ impl AudioRouterApp {
             .width(Length::Fill)
             .style(theme::well_style),
             presets,
+            self.view_lan_key(),
             row![
                 text("UDP 47990 discovery · UDP 47991 audio")
                     .size(11)
@@ -2044,9 +2366,83 @@ impl AudioRouterApp {
     }
 }
 
+fn absent_route_row<'a>(
+    channel_id: u32,
+    route: &'a ffi::AbsentRouteItem,
+    badge: &'static str,
+    tint: iced::Color,
+) -> Element<'a, Message> {
+    let reason = if route.kind == "app" && !cfg!(windows) {
+        "Windows only"
+    } else {
+        "Unavailable"
+    };
+    container(
+        row![
+            widgets::category_badge(badge, tint),
+            text(&route.name)
+                .size(12)
+                .color(theme::TEXT_MUTED)
+                .width(Length::Fill),
+            text(reason).size(10).color(theme::METER_AMBER),
+            button(text("×").size(13))
+                .padding([2, 6])
+                .style(theme::icon_remove_button)
+                .on_press(Message::ForgetAbsentRoute(channel_id, route.id)),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    )
+    .padding([6, 10])
+    .width(Length::Fill)
+    .style(theme::well_style)
+    .into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_stream_labels_only_claim_confirmed_receivers() {
+        assert_eq!(stream_button_label("streaming", 1, 1), "Live");
+        assert_eq!(stream_button_label("streaming", 2, 2), "Live · 2");
+        assert_eq!(stream_button_label("streaming", 1, 2), "Live · 1 of 2");
+        for state in ["offline", "unconfirmed", "connecting", "error"] {
+            assert!(!stream_button_label(state, 0, 1).contains("Live"));
+            assert_ne!(receiver_state_label(state, "why"), "Streaming");
+        }
+        assert_eq!(receiver_state_label("offline", "Receiver is off"), "Receiver is off");
+    }
+
+    #[test]
+    fn test_stream_stats_label() {
+        let mut stats = ffi::StreamStatItem {
+            input_id: 1,
+            receiving: true,
+            loss_percent: 1.26,
+            buffer_ms: 31.4,
+        };
+        assert_eq!(stream_stats_label(Some(&stats)), "Loss 1.3% · Buffer 31 ms");
+        stats.receiving = false;
+        assert_eq!(stream_stats_label(Some(&stats)), "No packets arriving");
+        assert_eq!(stream_stats_label(None), "No packets arriving");
+    }
+
+    #[test]
+    fn test_absent_route_survives_edge_ids() {
+        let node = -7i32;
+        assert_eq!(absent_route_from_edge("absent-input", node as u32, 3), Some((3, 7)));
+        assert_eq!(absent_route_from_edge("absent-output", 3, node as u32), Some((3, 7)));
+        assert_eq!(absent_route_from_edge("input-channel", 1, 2), None);
+    }
+
+    #[test]
+    fn test_app_capture_is_offered_on_windows_only() {
+        assert!(source_kinds(true).contains("app"));
+        assert!(!source_kinds(false).contains("app"));
+        assert!(APP_CAPTURE_NOTE.contains("Windows only"));
+    }
 
     #[test]
     fn test_vu_smoothing_attack_and_decay() {

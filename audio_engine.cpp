@@ -4,9 +4,11 @@
 #pragma warning(disable : 4005)
 #endif
 #include "audio_internal.h"
+#include "config_store.h"
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstring>
 #include <iostream>
 #include <unordered_set>
@@ -68,7 +70,9 @@ namespace audio {
         return ChannelType::Unknown;
     }
 
-    AudioEngine::AudioEngine() = default;
+    AudioEngine::AudioEngine()
+        : router_journal_(std::make_shared<config::RouterStateJournal>()) {
+    }
     AudioEngine::~AudioEngine() { Shutdown(); }
 
     bool AudioEngine::Init() {
@@ -127,46 +131,39 @@ namespace audio {
 #endif
     }
 
-    std::vector<DeviceInfo> AudioEngine::EnumerateCaptureDevices() {
+    // ma_context_get_devices returns memory that the next call reuses. The callback form is safe on
+    // several threads at once.
+    std::vector<DeviceInfo> AudioEngine::EnumerateDevices(ma_device_type type) {
         std::vector<DeviceInfo> result;
         if (!context_initialized_) return result;
 
-        ma_device_info* playback_infos = nullptr; ma_uint32 playback_count = 0;
-        ma_device_info* capture_infos = nullptr; ma_uint32 capture_count = 0;
-        if (ma_context_get_devices(&context_, &playback_infos, &playback_count, &capture_infos,
-            &capture_count) != MA_SUCCESS) {
-            return result;
-        }
-        for (ma_uint32 i = 0; i < capture_count; ++i) {
-            DeviceInfo info;
-            info.id = capture_infos[i].id;
-            info.name = capture_infos[i].name;
-            info.is_default = capture_infos[i].isDefault;
-            info.type = ClassifyDevice(capture_infos[i].name);
-            result.push_back(info);
-        }
+        struct Request {
+            ma_device_type type;
+            std::vector<DeviceInfo>* devices;
+        } request{ type, &result };
+        const ma_result status = ma_context_enumerate_devices(&context_,
+            [](ma_context*, ma_device_type device_type, const ma_device_info* device, void* user) -> ma_bool32 {
+                auto* req = static_cast<Request*>(user);
+                if (device_type == req->type) {
+                    DeviceInfo info;
+                    info.id = device->id;
+                    info.name = device->name;
+                    info.is_default = device->isDefault;
+                    info.type = ClassifyDevice(device->name);
+                    req->devices->push_back(std::move(info));
+                }
+                return MA_TRUE;
+            }, &request);
+        if (status != MA_SUCCESS) result.clear();
         return result;
     }
 
-    std::vector<DeviceInfo> AudioEngine::EnumeratePlaybackDevices() {
-        std::vector<DeviceInfo> result;
-        if (!context_initialized_) return result;
+    std::vector<DeviceInfo> AudioEngine::EnumerateCaptureDevices() {
+        return EnumerateDevices(ma_device_type_capture);
+    }
 
-        ma_device_info* playback_infos = nullptr; ma_uint32 playback_count = 0;
-        ma_device_info* capture_infos = nullptr; ma_uint32 capture_count = 0;
-        if (ma_context_get_devices(&context_, &playback_infos, &playback_count, &capture_infos,
-            &capture_count) != MA_SUCCESS) {
-            return result;
-        }
-        for (ma_uint32 i = 0; i < playback_count; ++i) {
-            DeviceInfo info;
-            info.id = playback_infos[i].id;
-            info.name = playback_infos[i].name;
-            info.is_default = playback_infos[i].isDefault;
-            info.type = ClassifyDevice(playback_infos[i].name);
-            result.push_back(info);
-        }
-        return result;
+    std::vector<DeviceInfo> AudioEngine::EnumeratePlaybackDevices() {
+        return EnumerateDevices(ma_device_type_playback);
     }
 
     void AudioEngine::SetNetworkLatencyMs(uint32_t ms) {
@@ -260,11 +257,15 @@ namespace audio {
         return true;
     }
 
+    static float ClampGain(float volume) {
+        return std::isfinite(volume) ? std::clamp(volume, 0.0f, kMaxGain) : 1.0f;
+    }
+
     void AudioEngine::SetInputVolume(uint32_t input_id, float volume) {
         std::lock_guard<std::mutex> lock(state_mutex_);
         auto& ctrl = input_controls_[input_id];
         if (!ctrl) ctrl = std::make_shared<ControlGain>();
-        ctrl->volume.store(volume, std::memory_order_relaxed);
+        ctrl->volume.store(ClampGain(volume), std::memory_order_relaxed);
     }
 
     void AudioEngine::SetInputMuted(uint32_t input_id, bool muted) {
@@ -300,8 +301,14 @@ namespace audio {
                 ? ctrl_it->second->volume.load(std::memory_order_relaxed) : 1.0f;
             bool muted = ctrl_it != input_controls_.end() && ctrl_it->second &&
                 ctrl_it->second->muted.load(std::memory_order_relaxed);
+            uint32_t network_device_id = 0;
+            bool persistent_id = false;
+            if (auto* net_in = dynamic_cast<NetworkInputSource*>(in.get())) {
+                network_device_id = net_in->DeviceId();
+                persistent_id = net_in->PersistentId();
+            }
             result.push_back({ in->Id(), in->Kind(), in->Name(), dtype, in->IsRunning(),
-                               in->PeakLevel(), volume, muted });
+                               in->PeakLevel(), volume, muted, network_device_id, persistent_id });
         }
         return result;
     }
@@ -333,10 +340,14 @@ namespace audio {
 
     bool AudioEngine::RenameChannel(uint32_t channel_id, const std::string& name) {
         std::lock_guard<std::mutex> lock(state_mutex_);
-        for (auto& c : channels_) {
-            if (c->Id() == channel_id) { c->SetName(name); return true; }
+        auto target = std::find_if(channels_.begin(), channels_.end(),
+            [&](const std::shared_ptr<Channel>& c) { return c->Id() == channel_id; });
+        if (target == channels_.end()) return false;
+        for (const auto& c : channels_) {
+            if (c->Id() != channel_id && c->Name() == name) return false;
         }
-        return false;
+        (*target)->SetName(name);
+        return true;
     }
 
     bool AudioEngine::AddInputToChannel(uint32_t channel_id, uint32_t input_id) {
@@ -427,7 +438,7 @@ namespace audio {
     void AudioEngine::SetChannelVolume(uint32_t channel_id, float volume) {
         std::lock_guard<std::mutex> lock(state_mutex_);
         for (auto& c : channels_) {
-            if (c->Id() == channel_id) { c->SetVolume(volume); break; }
+            if (c->Id() == channel_id) { c->SetVolume(ClampGain(volume)); break; }
         }
     }
 
@@ -438,10 +449,21 @@ namespace audio {
         }
     }
 
+    void AudioEngine::SetChannelSolo(uint32_t channel_id, bool solo) {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        for (auto& c : channels_) {
+            if (c->Id() == channel_id) {
+                c->SetSolo(solo);
+                PublishRoutingSnapshotLocked();
+                break;
+            }
+        }
+    }
+
     void AudioEngine::SetChannelInputVolume(uint32_t channel_id, uint32_t input_id, float volume) {
         std::lock_guard<std::mutex> lock(state_mutex_);
         for (auto& c : channels_) {
-            if (c->Id() == channel_id) { c->SetInputVolume(input_id, volume); break; }
+            if (c->Id() == channel_id) { c->SetInputVolume(input_id, ClampGain(volume)); break; }
         }
     }
 
@@ -489,7 +511,7 @@ namespace audio {
         result.reserve(channels_.size());
         for (auto& c : channels_) {
             result.push_back({ c->Id(), c->Name(), c->InputIds(), c->ChannelSourceIds(),
-                               c->PeakLevel(), c->Volume(), c->Muted() });
+                               c->PeakLevel(), c->Volume(), c->Muted(), c->Solo() });
         }
         return result;
     }
@@ -573,7 +595,7 @@ namespace audio {
     void AudioEngine::SetOutputVolume(uint32_t output_id, float volume) {
         std::lock_guard<std::mutex> lock(state_mutex_);
         for (auto& o : outputs_) {
-            if (o->Id() == output_id) { o->SetVolume(volume); break; }
+            if (o->Id() == output_id) { o->SetVolume(ClampGain(volume)); break; }
         }
     }
 
@@ -609,6 +631,8 @@ namespace audio {
                                 topology_dirty_.exchange(false, std::memory_order_acq_rel);
 
 #ifdef _WIN32
+        RetryPendingUnmutes();
+
         // Check app input PID liveness even if audio endpoints didn't change
         std::vector<std::shared_ptr<AppInputSource>> app_inputs;
         {
@@ -637,6 +661,7 @@ namespace audio {
         if (!need_device_scan) {
             return report;
         }
+        report.devices_scanned = true;
 
         NotifySessionBlockerEndpointsChanged(session_blocker_);
 

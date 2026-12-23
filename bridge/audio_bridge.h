@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -9,6 +10,8 @@
 
 #include "audio_engine.h"
 #include "network_sender.h"
+#include "pending_routes.h"
+#include "source_watcher.h"
 #include "rust/cxx.h"
 
 namespace bridge {
@@ -21,11 +24,13 @@ struct ChannelInputItem;
 struct ChannelRefItem;
 struct SourceOption;
 struct ReceiverItem;
+struct AbsentRouteItem;
 struct ChannelItem;
 struct OutputItem;
 struct VirtualCableInfo;
 struct BackendSnapshot;
 struct PeakReading;
+struct StreamStatItem;
 struct PollResult;
 struct ActionResult;
 
@@ -47,15 +52,17 @@ public:
     ActionResult remove_channel(uint32_t channel_id);
     ActionResult rename_channel(uint32_t channel_id, rust::Str name);
 
-    ActionResult add_input_to_channel(uint32_t channel_id, uint32_t source_index);
+    ActionResult add_input_to_channel(uint32_t channel_id, uint32_t source_id);
     ActionResult capture_all_sources(uint32_t channel_id);
     ActionResult remove_input_from_channel(uint32_t channel_id, uint32_t input_id);
+    ActionResult forget_absent_route(uint32_t channel_id, uint32_t route_id);
 
     void set_channel_input_volume(uint32_t channel_id, uint32_t input_id, uint32_t volume_pct);
     ActionResult toggle_channel_input_mute(uint32_t channel_id, uint32_t input_id);
 
     void set_channel_volume(uint32_t channel_id, uint32_t volume_pct);
     ActionResult toggle_channel_mute(uint32_t channel_id);
+    ActionResult toggle_channel_solo(uint32_t channel_id);
 
     ActionResult add_channel_source(uint32_t target_channel_id, uint32_t source_channel_id);
     ActionResult remove_channel_source(uint32_t target_channel_id, uint32_t source_channel_id);
@@ -70,6 +77,8 @@ public:
 
     ActionResult rescan_devices();
     void set_network_latency_ms(uint32_t ms);
+    // Empty turns signing off.
+    ActionResult set_lan_key(rust::Str key);
 
     VirtualCableInfo vcable_primary_action();
     VirtualCableInfo vcable_state();
@@ -93,6 +102,7 @@ private:
         audio::AppInfo app;
         uint32_t network_device_id = 0;
         std::string display_name;
+        uint32_t id = 0; // same source, same id, whatever else appears or goes away
     };
 
     struct ChannelSend {
@@ -100,10 +110,23 @@ private:
         std::string target_name;
         std::string ip;
         uint16_t port = 0;
+        net::ReceiverPresence presence;
         std::string last_reported_state;
     };
 
+    static const char* send_state(const ChannelSend& send);
+    void fill_active_receiver(ReceiverItem& item, const ChannelSend& send) const;
+    void use_lan_key(const std::string& key);
+    audio::SourceScan scan_sources();
+    // Reads the last background scan. After an action that changes devices, call
+    // source_watcher_.Refresh() first.
     void refresh_sources_cache();
+    uint32_t absent_input_id(const config::SavedChannelInput& input);
+    uint32_t absent_output_id(const std::string& device_name);
+    VirtualCableInfo describe_vcable(bool installed);
+    // Looking for physical inputs is slow, so callers ask for it only when devices changed.
+    bool attach_pending_routes(bool scan_devices);
+    uint32_t sender_id_for_channel(uint32_t channel_id);
     void refresh_channel_tap(uint32_t channel_id);
     void cleanup_unused_input(uint32_t input_id);
     bool channel_has_vcable_and_app_overlap(uint32_t channel_id);
@@ -113,13 +136,24 @@ private:
         const std::vector<audio::AudioEngine::InputSnapshot>& inputs) const;
     uint32_t resolve_input_id(int32_t id);
     std::string next_channel_name();
-    void compute_channel_send_aggregate(uint32_t channel_id, std::string& state_out, uint32_t& count_out);
+    void compute_channel_send_aggregate(uint32_t channel_id, std::string& state_out,
+        uint32_t& count_out, uint32_t& live_out);
     rust::Vec<ReceiverItem> make_receiver_items(uint32_t channel_id);
 
     audio::AudioEngine engine_;
+    std::string lan_key_;
+    std::shared_ptr<const net::PacketKey> packet_key_;
     net::ReceiverScanner receiver_scanner_;
     std::vector<net::ReceiverInfo> known_receivers_;
     std::unordered_map<uint32_t, std::vector<ChannelSend>> channel_senders_;
+    std::unordered_map<uint32_t, uint32_t> channel_sender_ids_;
+    config::PendingRoutes pending_routes_;
+    std::chrono::steady_clock::time_point next_attach_{};
+    bool config_save_safe_ = true;
+    audio::SourceWatcher source_watcher_{ [this] { return scan_sources(); } };
+    audio::SourceScan shown_scan_;
+    std::vector<audio::NetworkSenderInfo> shown_senders_;
+    audio::StableIds ids_;
     std::vector<SourceCandidate> all_sources_;
     std::unordered_map<uint32_t, std::vector<SourceCandidate>> channel_candidates_;
     std::unordered_map<int32_t, SourceCandidate> pending_sources_;
@@ -128,5 +162,9 @@ private:
 };
 
 std::unique_ptr<AudioBackend> create_backend();
+
+// False if another AudioRouter is running with the same settings. Held until this process ends.
+bool acquire_instance_lock();
+void show_already_running();
 
 } // namespace bridge

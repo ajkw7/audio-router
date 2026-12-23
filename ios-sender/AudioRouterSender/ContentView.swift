@@ -75,6 +75,14 @@ struct WebViewContainer: UIViewRepresentable {
                 } else {
                     streamer.stop()
                 }
+            case "connectManual":
+                if let ip = body["ip"] as? String {
+                    streamer.startManual(ip: ip)
+                }
+            case "setLanKey":
+                if let key = body["key"] as? String {
+                    streamer.setLanKey(key)
+                }
             default:
                 break
             }

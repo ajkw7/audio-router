@@ -8,12 +8,19 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <iterator>
 #include <sstream>
 #include <variant>
 
 #ifdef _WIN32
 #include <windows.h>
 #include <shlobj.h>
+#else
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 namespace config {
@@ -118,6 +125,21 @@ namespace config {
                 return false;
             }
 
+            bool ParseHex4(uint32_t* out) {
+                if (pos_ + 4 > s_.size()) return false;
+                uint32_t v = 0;
+                for (int i = 0; i < 4; ++i) {
+                    char h = s_[pos_++];
+                    v <<= 4;
+                    if (h >= '0' && h <= '9') v |= (uint32_t)(h - '0');
+                    else if (h >= 'a' && h <= 'f') v |= (uint32_t)(h - 'a' + 10);
+                    else if (h >= 'A' && h <= 'F') v |= (uint32_t)(h - 'A' + 10);
+                    else return false;
+                }
+                *out = v;
+                return true;
+            }
+
             bool ParseString(std::string& out) {
                 if (pos_ >= s_.size() || s_[pos_] != '"') return false;
                 ++pos_;
@@ -138,20 +160,32 @@ namespace config {
                         case 'r': out.push_back('\r'); break;
                         case 't': out.push_back('\t'); break;
                         case 'u': {
-                            if (pos_ + 4 > s_.size()) return false;
-                            unsigned int cp = 0;
-                            for (int i = 0; i < 4; ++i) {
-                                char h = s_[pos_++];
-                                cp <<= 4;
-                                if (h >= '0' && h <= '9') cp |= (unsigned int)(h - '0');
-                                else if (h >= 'a' && h <= 'f') cp |= (unsigned int)(h - 'a' + 10);
-                                else if (h >= 'A' && h <= 'F') cp |= (unsigned int)(h - 'A' + 10);
-                                else return false;
+                            uint32_t cp = 0;
+                            if (!ParseHex4(&cp)) return false;
+                            if (cp >= 0xD800 && cp <= 0xDFFF) {
+                                // Half of a character above U+FFFF; without its other half it is U+FFFD.
+                                const size_t after = pos_;
+                                uint32_t low = 0;
+                                if (cp <= 0xDBFF && s_.compare(pos_, 2, "\\u") == 0) {
+                                    pos_ += 2;
+                                    if (!ParseHex4(&low)) return false;
+                                }
+                                if (low >= 0xDC00 && low <= 0xDFFF) {
+                                    cp = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00);
+                                } else {
+                                    cp = 0xFFFD;
+                                    pos_ = after;
+                                }
                             }
                             if (cp < 0x80) {
                                 out.push_back((char)cp);
                             } else if (cp < 0x800) {
                                 out.push_back((char)(0xC0 | (cp >> 6)));
+                                out.push_back((char)(0x80 | (cp & 0x3F)));
+                            } else if (cp >= 0x10000) {
+                                out.push_back((char)(0xF0 | (cp >> 18)));
+                                out.push_back((char)(0x80 | ((cp >> 12) & 0x3F)));
+                                out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
                                 out.push_back((char)(0x80 | (cp & 0x3F)));
                             } else {
                                 out.push_back((char)(0xE0 | (cp >> 12)));
@@ -266,7 +300,97 @@ namespace config {
 
         float ClampVolume(double v) {
             if (!std::isfinite(v)) return 1.0f;
-            return static_cast<float>(std::clamp(v, 0.0, 1.0));
+            return static_cast<float>(std::clamp(v, 0.0, (double)kMaxVolume));
+        }
+
+        uint32_t ReadU32(const JsonValue& obj, const char* key) {
+            auto* v = obj.Get(key);
+            double n = v ? v->AsNumber(0.0) : 0.0;
+            return (n >= 0.0 && n <= 4294967295.0) ? static_cast<uint32_t>(n) : 0;
+        }
+
+        bool WriteWholeFile(const std::filesystem::path& path, const std::string& data) {
+#ifdef _WIN32
+            HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (h == INVALID_HANDLE_VALUE) return false;
+            DWORD written = 0;
+            bool ok = WriteFile(h, data.data(), (DWORD)data.size(), &written, nullptr) &&
+                written == data.size() && FlushFileBuffers(h);
+            return CloseHandle(h) && ok;
+#else
+            // The settings hold the LAN key. A file left behind would keep its wider permissions.
+            unlink(path.c_str());
+            int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+            if (fd < 0) return false;
+            size_t done = 0;
+            while (done < data.size()) {
+                ssize_t n = write(fd, data.data() + done, data.size() - done);
+                if (n <= 0) break;
+                done += (size_t)n;
+            }
+            bool ok = done == data.size() && fsync(fd) == 0;
+            return close(fd) == 0 && ok;
+#endif
+        }
+
+        // Readers, and a crash at any point, see either the old or the new file.
+        bool SaveFileAtomically(const std::string& path, const std::string& data) {
+            if (path.empty()) return false;
+            std::error_code ec;
+            std::filesystem::path target = PathFromUtf8(path);
+            if (target.has_parent_path()) {
+                std::filesystem::create_directories(target.parent_path(), ec);
+                if (ec) return false;
+            }
+            std::filesystem::path tmp = target;
+            tmp += ".tmp";
+            bool ok = WriteWholeFile(tmp, data);
+            if (ok) {
+#ifdef _WIN32
+                ok = MoveFileExW(tmp.c_str(), target.c_str(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+#else
+                std::filesystem::rename(tmp, target, ec);
+                ok = !ec;
+#endif
+            }
+            if (!ok) std::filesystem::remove(tmp, ec);
+            return ok;
+        }
+
+        enum class ReadStatus { Ok, Missing, Failed };
+
+        ReadStatus ReadWholeFile(const std::string& path, std::string* out) {
+            std::error_code ec;
+            if (path.empty()) return ReadStatus::Missing;
+            std::filesystem::path p = PathFromUtf8(path);
+            if (!std::filesystem::exists(p, ec)) return ec ? ReadStatus::Failed : ReadStatus::Missing;
+            std::ifstream ifs(p, std::ios::binary);
+            if (!ifs) return ReadStatus::Failed;
+            out->assign(std::istreambuf_iterator<char>(ifs), std::istreambuf_iterator<char>());
+            return ifs.bad() ? ReadStatus::Failed : ReadStatus::Ok;
+        }
+
+        // Moves (or copies) the file to the first free of <path>.bak, <path>.bak1, ...
+        std::string BackUpFile(const std::string& path, bool keep_original) {
+            for (int i = 0; i < 1000; ++i) {
+                std::string candidate = path + ".bak" + (i == 0 ? "" : std::to_string(i));
+                std::error_code ec;
+                if (std::filesystem::exists(PathFromUtf8(candidate), ec) || ec) continue;
+                if (keep_original) {
+                    std::filesystem::copy_file(PathFromUtf8(path), PathFromUtf8(candidate), ec);
+                } else {
+                    std::filesystem::rename(PathFromUtf8(path), PathFromUtf8(candidate), ec);
+                }
+                return ec ? "" : candidate;
+            }
+            return "";
+        }
+
+        uint32_t FileVersion(const JsonValue& root) {
+            uint32_t v = ReadU32(root, "version");
+            return v == 0 ? 1 : v;
         }
 
     }
@@ -310,9 +434,13 @@ namespace config {
         std::ostringstream os;
         os << std::setprecision(6);
         os << "{\n";
+        os << "  \"version\": " << kConfigVersion << ",\n";
         os << "  \"network_latency_ms\": " << cfg.network_latency_ms << ",\n";
         os << "  \"view_mode\": "; WriteJsonString(os, cfg.view_mode); os << ",\n";
         os << "  \"block_direct_audio\": " << (cfg.block_direct_audio ? "true" : "false") << ",\n";
+        if (!cfg.lan_key.empty()) {
+            os << "  \"lan_key\": "; WriteJsonString(os, cfg.lan_key); os << ",\n";
+        }
 
         os << "  \"outputs\": [\n";
         for (size_t i = 0; i < cfg.outputs.size(); ++i) {
@@ -329,7 +457,9 @@ namespace config {
             const auto& in = cfg.inputs[i];
             os << "    {\"kind\": "; WriteJsonString(os, in.kind);
             os << ", \"name\": "; WriteJsonString(os, in.name);
-            os << ", \"volume\": " << in.volume << ", \"muted\": " << (in.muted ? "true" : "false") << "}";
+            os << ", \"volume\": " << in.volume << ", \"muted\": " << (in.muted ? "true" : "false");
+            if (in.network_id != 0) os << ", \"network_id\": " << in.network_id;
+            os << "}";
             if (i + 1 < cfg.inputs.size()) os << ",";
             os << "\n";
         }
@@ -342,13 +472,16 @@ namespace config {
             os << "      \"name\": "; WriteJsonString(os, ch.name); os << ",\n";
             os << "      \"volume\": " << ch.volume << ",\n";
             os << "      \"muted\": " << (ch.muted ? "true" : "false") << ",\n";
+            if (ch.sender_id != 0) os << "      \"sender_id\": " << ch.sender_id << ",\n";
 
             os << "      \"inputs\": [";
             for (size_t j = 0; j < ch.inputs.size(); ++j) {
                 const auto& ci = ch.inputs[j];
                 os << "{\"kind\": "; WriteJsonString(os, ci.kind);
                 os << ", \"name\": "; WriteJsonString(os, ci.name);
-                os << ", \"volume\": " << ci.volume << ", \"muted\": " << (ci.muted ? "true" : "false") << "}";
+                os << ", \"volume\": " << ci.volume << ", \"muted\": " << (ci.muted ? "true" : "false");
+                if (ci.network_id != 0) os << ", \"network_id\": " << ci.network_id;
+                os << "}";
                 if (j + 1 < ch.inputs.size()) os << ", ";
             }
             os << "],\n";
@@ -359,6 +492,15 @@ namespace config {
                 if (j + 1 < ch.channel_sources.size()) os << ", ";
             }
             os << "],\n";
+
+            if (!ch.channel_source_indexes.empty()) {
+                os << "      \"channel_source_indexes\": [";
+                for (size_t j = 0; j < ch.channel_source_indexes.size(); ++j) {
+                    os << ch.channel_source_indexes[j];
+                    if (j + 1 < ch.channel_source_indexes.size()) os << ", ";
+                }
+                os << "],\n";
+            }
 
             os << "      \"outputs\": [";
             for (size_t j = 0; j < ch.outputs.size(); ++j) {
@@ -412,6 +554,7 @@ namespace config {
         if (auto* v = root.Get("block_direct_audio"); v && v->IsBool()) {
             parsed.block_direct_audio = v->AsBool(false);
         }
+        if (auto* v = root.Get("lan_key"); v && v->IsString()) parsed.lan_key = v->AsString();
 
         if (auto* arr = root.Get("outputs"); arr && arr->IsArray()) {
             for (const auto& item : *arr->AsArray()) {
@@ -432,6 +575,7 @@ namespace config {
                 if (auto* n = item.Get("name")) in.name = n->AsString();
                 if (auto* vol = item.Get("volume")) in.volume = ClampVolume(vol->AsNumber(1.0));
                 if (auto* m = item.Get("muted")) in.muted = m->AsBool(false);
+                in.network_id = ReadU32(item, "network_id");
                 if (!in.name.empty() && !in.kind.empty()) parsed.inputs.push_back(std::move(in));
             }
         }
@@ -444,6 +588,7 @@ namespace config {
                 if (ch.name.empty()) continue;
                 if (auto* vol = item.Get("volume")) ch.volume = ClampVolume(vol->AsNumber(1.0));
                 if (auto* m = item.Get("muted")) ch.muted = m->AsBool(false);
+                ch.sender_id = ReadU32(item, "sender_id");
 
                 if (auto* ins = item.Get("inputs"); ins && ins->IsArray()) {
                     for (const auto& ci_val : *ins->AsArray()) {
@@ -453,12 +598,20 @@ namespace config {
                         if (auto* n = ci_val.Get("name")) ci.name = n->AsString();
                         if (auto* v = ci_val.Get("volume")) ci.volume = ClampVolume(v->AsNumber(1.0));
                         if (auto* mu = ci_val.Get("muted")) ci.muted = mu->AsBool(false);
+                        ci.network_id = ReadU32(ci_val, "network_id");
                         if (!ci.name.empty() && !ci.kind.empty()) ch.inputs.push_back(std::move(ci));
                     }
                 }
                 if (auto* srcs = item.Get("channel_sources"); srcs && srcs->IsArray()) {
                     for (const auto& s : *srcs->AsArray()) {
                         if (s.IsString()) ch.channel_sources.push_back(s.AsString());
+                    }
+                }
+                if (auto* idx = item.Get("channel_source_indexes"); idx && idx->IsArray()) {
+                    for (const auto& i : *idx->AsArray()) {
+                        const double n = i.AsNumber(-1.0);
+                        ch.channel_source_indexes.push_back(n >= 0.0 && n < (double)UINT32_MAX
+                            ? static_cast<uint32_t>(n) : UINT32_MAX);
                     }
                 }
                 if (auto* outs = item.Get("outputs"); outs && outs->IsArray()) {
@@ -505,44 +658,228 @@ namespace config {
         return true;
     }
 
+    std::vector<std::vector<size_t>> ResolveChannelSources(const std::vector<SavedChannel>& channels) {
+        std::vector<std::vector<size_t>> result(channels.size());
+        for (size_t target = 0; target < channels.size(); ++target) {
+            const auto& names = channels[target].channel_sources;
+            const auto& indexes = channels[target].channel_source_indexes;
+            for (size_t i = 0; i < names.size(); ++i) {
+                // An index that does not fit its name is from a file that was edited by hand.
+                if (indexes.size() == names.size() && indexes[i] < channels.size() &&
+                    channels[indexes[i]].name == names[i]) {
+                    result[target].push_back(indexes[i]);
+                    continue;
+                }
+                for (size_t c = channels.size(); c-- > 0;) {
+                    if (c == target || channels[c].name != names[i]) continue;
+                    result[target].push_back(c);
+                    break;
+                }
+            }
+        }
+        return result;
+    }
+
     bool SaveConfigToFile(const std::string& path, const AppConfig& cfg) {
-        if (path.empty()) return false;
-        std::error_code ec;
-        std::filesystem::path target = PathFromUtf8(path);
-        if (target.has_parent_path()) {
-            std::filesystem::create_directories(target.parent_path(), ec);
-            if (ec) return false;
-        }
-        std::filesystem::path tmp = target;
-        tmp += ".tmp";
-
-        {
-            std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
-            if (!ofs) return false;
-            std::string json = SerializeConfigJson(cfg);
-            ofs.write(json.data(), (std::streamsize)json.size());
-            ofs.flush();
-            if (!ofs) return false;
-        }
-
-        std::filesystem::rename(tmp, target, ec);
-        if (ec) {
-            // On Windows, rename fails if target exists on some filesystems/APIs; remove + rename fallback
-            std::filesystem::remove(target, ec);
-            ec.clear();
-            std::filesystem::rename(tmp, target, ec);
-            if (ec) return false;
-        }
-        return true;
+        return SaveFileAtomically(path, SerializeConfigJson(cfg));
     }
 
     bool LoadConfigFromFile(const std::string& path, AppConfig* out) {
-        if (path.empty() || !out) return false;
-        std::ifstream ifs(PathFromUtf8(path), std::ios::binary);
-        if (!ifs) return false;
-        std::ostringstream ss;
-        ss << ifs.rdbuf();
-        return ParseConfigJson(ss.str(), out);
+        std::string json;
+        return out && ReadWholeFile(path, &json) == ReadStatus::Ok && ParseConfigJson(json, out);
+    }
+
+    LoadResult LoadConfigWithBackup(const std::string& path, AppConfig* out) {
+#ifndef _WIN32
+        // Older versions let other users read the file, and with it the LAN key. Backups copy its mode.
+        struct stat st {};
+        if (stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode) && (st.st_mode & 077) != 0) {
+            (void)chmod(path.c_str(), st.st_mode & 0700);
+        }
+#endif
+        std::string json;
+        switch (ReadWholeFile(path, &json)) {
+        case ReadStatus::Missing: return { LoadStatus::Missing, "", true };
+        case ReadStatus::Failed: return { LoadStatus::Unreadable, "", false };
+        default: break;
+        }
+
+        if (!ParseConfigJson(json, out)) {
+            std::string backup = BackUpFile(path, false);
+            return { LoadStatus::Corrupt, backup, !backup.empty() };
+        }
+        JsonValue root;
+        if (JsonParser(json).Parse(root) && FileVersion(root) > kConfigVersion) {
+            std::string backup = BackUpFile(path, true);
+            return { LoadStatus::NewerVersion, backup, !backup.empty() };
+        }
+        return { LoadStatus::Loaded, "", true };
+    }
+
+    // -------------------------------------------------------------------------
+    // Router-Only Mode state
+    // -------------------------------------------------------------------------
+
+    std::string DefaultRouterStatePath() {
+        std::filesystem::path p = PathFromUtf8(DefaultConfigPath());
+        return PathToUtf8(p.replace_filename("router_state.json"));
+    }
+
+    std::string SerializeRouterStateJson(const RouterState& state) {
+        std::ostringstream os;
+        os << "{\n  \"version\": 1,\n  \"owner_pid\": " << state.owner_pid << ",\n";
+        os << "  \"previous_default_device\": "; WriteJsonString(os, state.previous_default_device);
+        if (!state.previous_communications_device.empty()) {
+            os << ",\n  \"previous_communications_device\": ";
+            WriteJsonString(os, state.previous_communications_device);
+        }
+        os << ",\n  \"muted_sessions\": [";
+        for (size_t i = 0; i < state.muted_sessions.size(); ++i) {
+            const auto& m = state.muted_sessions[i];
+            os << (i == 0 ? "\n" : ",\n") << "    {\"endpoint\": "; WriteJsonString(os, m.endpoint);
+            os << ", \"instance\": "; WriteJsonString(os, m.instance);
+            os << ", \"session\": "; WriteJsonString(os, m.session);
+            os << "}";
+        }
+        os << "\n  ]\n}\n";
+        return os.str();
+    }
+
+    bool ParseRouterStateJson(const std::string& json, RouterState* out) {
+        JsonValue root;
+        JsonParser parser(json);
+        if (!out || !parser.Parse(root) || !root.IsObject()) return false;
+        RouterState parsed;
+        parsed.owner_pid = ReadU32(root, "owner_pid");
+        if (auto* v = root.Get("previous_default_device")) parsed.previous_default_device = v->AsString();
+        if (auto* v = root.Get("previous_communications_device")) {
+            parsed.previous_communications_device = v->AsString();
+        }
+        if (auto* arr = root.Get("muted_sessions"); arr && arr->IsArray()) {
+            for (const auto& item : *arr->AsArray()) {
+                MutedSession m;
+                if (auto* v = item.Get("endpoint")) m.endpoint = v->AsString();
+                if (auto* v = item.Get("instance")) m.instance = v->AsString();
+                if (auto* v = item.Get("session")) m.session = v->AsString();
+                if (!m.endpoint.empty() && !m.instance.empty()) parsed.muted_sessions.push_back(std::move(m));
+            }
+        }
+        *out = std::move(parsed);
+        return true;
+    }
+
+    std::vector<size_t> TakeSessionsToUnmute(std::vector<MutedSession>& saved,
+        const std::vector<MutedSession>& live) {
+        std::vector<bool> unmute(live.size(), false);
+        std::vector<MutedSession> remaining;
+        for (auto& s : saved) {
+            bool found = false;
+            for (size_t i = 0; i < live.size(); ++i) {
+                if (live[i].endpoint == s.endpoint && live[i].instance == s.instance) {
+                    unmute[i] = found = true;
+                }
+            }
+            if (!found && !s.session.empty()) {
+                for (size_t i = 0; i < live.size(); ++i) {
+                    if (live[i].endpoint == s.endpoint && live[i].session == s.session) {
+                        unmute[i] = found = true;
+                    }
+                }
+            }
+            // Without an app identity a later run could never be recognised.
+            if (!found && !s.session.empty()) remaining.push_back(std::move(s));
+        }
+        saved = std::move(remaining);
+
+        std::vector<size_t> result;
+        for (size_t i = 0; i < live.size(); ++i) {
+            if (unmute[i]) result.push_back(i);
+        }
+        return result;
+    }
+
+    void RouterStateJournal::Open(const std::string& path) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        path_ = path;
+        state_ = {};
+        std::string json;
+        switch (ReadWholeFile(path, &json)) {
+        case ReadStatus::Ok:
+            if (!ParseRouterStateJson(json, &state_) && BackUpFile(path, false).empty()) read_only_ = true;
+            break;
+        case ReadStatus::Failed: read_only_ = true; break;
+        default: break;
+        }
+    }
+
+    bool RouterStateJournal::Update(const std::function<void(RouterState&)>& change) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (read_only_) return false;
+        RouterState next = state_;
+        change(next);
+        next.owner_pid = owner_pid_;
+        if (!path_.empty()) {
+            if (next.Empty()) {
+                std::error_code ec;
+                std::filesystem::remove(PathFromUtf8(path_), ec);
+                if (ec) return false;
+            } else if (!SaveFileAtomically(path_, SerializeRouterStateJson(next))) {
+                return false;
+            }
+        }
+        state_ = std::move(next);
+        return true;
+    }
+
+    // -------------------------------------------------------------------------
+    // Instance lock
+    // -------------------------------------------------------------------------
+
+    std::string DefaultInstanceLockPath() {
+        std::filesystem::path p = PathFromUtf8(DefaultConfigPath());
+        return PathToUtf8(p.replace_filename("instance.lock"));
+    }
+
+    InstanceLock::Result InstanceLock::Acquire(const std::string& path) {
+        if (handle_ != -1) return Result::Acquired;
+        const std::filesystem::path p = PathFromUtf8(path);
+        std::error_code ec;
+        std::filesystem::create_directories(p.parent_path(), ec);
+#ifdef _WIN32
+        // Shared access, so that a virus scanner or backup reading the file is not taken for a copy.
+        HANDLE file = CreateFileW(p.c_str(), GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) return Result::Unavailable;
+        OVERLAPPED range{};
+        if (!LockFileEx(file, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &range)) {
+            const DWORD error = GetLastError();
+            CloseHandle(file);
+            return error == ERROR_LOCK_VIOLATION || error == ERROR_IO_PENDING
+                ? Result::HeldByOther : Result::Unavailable;
+        }
+        handle_ = reinterpret_cast<intptr_t>(file);
+#else
+        int fd = open(p.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+        if (fd < 0) return Result::Unavailable;
+        if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+            const bool held = errno == EWOULDBLOCK;
+            close(fd);
+            return held ? Result::HeldByOther : Result::Unavailable;
+        }
+        handle_ = fd;
+#endif
+        return Result::Acquired;
+    }
+
+    void InstanceLock::Release() {
+        if (handle_ == -1) return;
+#ifdef _WIN32
+        CloseHandle(reinterpret_cast<HANDLE>(handle_));
+#else
+        close(static_cast<int>(handle_));
+#endif
+        handle_ = -1;
     }
 
 }

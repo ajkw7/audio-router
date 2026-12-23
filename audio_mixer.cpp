@@ -45,13 +45,6 @@ namespace audio {
             }
             if (out_read) *out_read = total_read;
         }
-
-        inline float SoftLimit(float x) {
-            if (!std::isfinite(x)) return 0.0f;
-            float ax = std::fabs(x);
-            if (ax <= 0.90f) return x;
-            return std::copysign(0.90f + 0.10f * std::tanh((ax - 0.90f) / 0.10f), x);
-        }
     }
 
     // -------------------------------------------------------------------------
@@ -90,6 +83,7 @@ namespace audio {
     void InputStreamBuffer::Reset() {
         if (rb_initialized) ma_pcm_rb_reset(&rb);
         current_ratio.store(1.0f, std::memory_order_relaxed);
+        buffered_frames.store(0.0f, std::memory_order_relaxed);
         peak_level.store(0.0f, std::memory_order_relaxed);
         reset_requested.store(true, std::memory_order_release);
     }
@@ -158,6 +152,7 @@ namespace audio {
         }
 
         auto emit_silence_fade = [&]() {
+            buffered_frames.store(0.0f, std::memory_order_relaxed);
             const uint32_t fade_frames = std::min<uint32_t>(out_frames, 32);
             for (uint32_t f = 0; f < out_frames; ++f) {
                 float gain = (f < fade_frames) ? (1.0f - (float)(f + 1) / (float)fade_frames) : 0.0f;
@@ -204,6 +199,8 @@ namespace audio {
         // Adaptive PI drift controller: keep buffer centered at target_frames (critically damped)
         float err = static_cast<float>((int32_t)avail - (int32_t)target_frames);
         smoothed_err = 0.95f * smoothed_err + 0.05f * err;
+        buffered_frames.store(std::max(0.0f, static_cast<float>(target_frames) + smoothed_err),
+            std::memory_order_relaxed);
         integral_err = std::clamp(integral_err + smoothed_err, -250000.0f, 250000.0f);
         float ratio = std::clamp(1.0f + smoothed_err * 0.000020f + integral_err * 0.00000002f, 0.995f, 1.005f);
         uint32_t rate_n = static_cast<uint32_t>(std::lround(ratio * 10000.0f));
@@ -464,21 +461,8 @@ namespace audio {
 
         const float target_gain = self->muted_.load(std::memory_order_relaxed)
             ? 0.0f : self->volume_.load(std::memory_order_relaxed);
-        float g = self->smoothed_gain_;
-        const float step = (target_gain - g) / static_cast<float>(frame_count);
-        float peak = 0.0f;
-
-        for (ma_uint32 f = 0; f < frame_count; ++f) {
-            g += step;
-            for (ma_uint32 c = 0; c < self->channel_count_; ++c) {
-                size_t idx = (size_t)f * self->channel_count_ + c;
-                float s = out[idx] * g;
-                out[idx] = s;
-                float a = std::fabs(s);
-                if (a > peak) peak = a;
-            }
-        }
-        self->smoothed_gain_ = target_gain;
+        const float peak = ApplyOutputGain(out, frame_count, self->channel_count_, self->smoothed_gain_,
+            target_gain, self->limiter_);
         self->peak_level_.store(peak, std::memory_order_relaxed);
 
         if (frame_count > 0) {
@@ -507,6 +491,7 @@ namespace audio {
         integral_err_ = 0.0f;
         last_rate_n_ = 10000;
         cb_pending_frames_ = 0;
+        limiter_.Reset();
         smoothed_gain_ = muted_.load(std::memory_order_relaxed) ? 0.0f : volume_.load(std::memory_order_relaxed);
 
         ma_device_config cfg = ma_device_config_init(ma_device_type_playback);
@@ -621,6 +606,7 @@ namespace audio {
         channel_source_ids_.erase(
             std::remove(channel_source_ids_.begin(), channel_source_ids_.end(), channel_id),
             channel_source_ids_.end());
+        source_gates_.erase(channel_id);
     }
 
     bool Channel::HasChannelSource(uint32_t channel_id) const {
@@ -634,6 +620,12 @@ namespace audio {
         auto ctrl = std::make_shared<ControlGain>();
         input_controls_[input_id] = ctrl;
         return ctrl;
+    }
+
+    std::shared_ptr<ControlGain> Channel::GetOrCreateSourceGate(uint32_t channel_id) {
+        auto& gate = source_gates_[channel_id];
+        if (!gate) gate = std::make_shared<ControlGain>();
+        return gate;
     }
 
     void Channel::SetInputVolume(uint32_t input_id, float volume) {
@@ -739,7 +731,7 @@ namespace audio {
             for (uint32_t src_cid : ch->ChannelSourceIds()) {
                 auto it = chan_idx_by_id.find(src_cid);
                 if (it != chan_idx_by_id.end()) {
-                    entry.source_channel_indices.push_back(it->second);
+                    entry.sources.push_back({ it->second, ch->GetOrCreateSourceGate(src_cid) });
                 }
             }
             for (size_t oi = 0; oi < outputs_.size(); ++oi) {
@@ -749,6 +741,28 @@ namespace audio {
                 }
             }
             snap->channels.push_back(std::move(entry));
+        }
+
+        if (std::any_of(sorted.begin(), sorted.end(), [](const auto& ch) { return ch->Solo(); })) {
+            // `feeds`: soloed, or mixed into a soloed channel. `carries`: soloed, or mixed from one.
+            std::vector<bool> feeds(sorted.size()), carries(sorted.size());
+            for (size_t i = 0; i < sorted.size(); ++i) feeds[i] = carries[i] = sorted[i]->Solo();
+            for (size_t i = 0; i < sorted.size(); ++i) {
+                for (const auto& src : snap->channels[i].sources) {
+                    if (carries[src.channel_index]) carries[i] = true;
+                }
+            }
+            for (size_t i = sorted.size(); i-- > 0;) {
+                for (const auto& src : snap->channels[i].sources) {
+                    if (feeds[i]) feeds[src.channel_index] = true;
+                }
+            }
+            for (size_t i = 0; i < sorted.size(); ++i) {
+                auto& entry = snap->channels[i];
+                entry.inputs_open = feeds[i];
+                entry.outputs_open = carries[i];
+                for (auto& src : entry.sources) src.open = feeds[i] || carries[src.channel_index];
+            }
         }
 
         active_snapshot_.store(std::move(snap), std::memory_order_release);
@@ -830,8 +844,8 @@ namespace audio {
             input_ptrs[i] = sbuf->PullFrames(frame_count, in.source->TargetLatencyMs());
         }
 
-        // Scratch space: channels followed by outputs
-        size_t needed_scratch = (num_channels + num_outputs) * total_floats;
+        // Scratch space: channels followed by outputs, then one block for a channel that solo is fading
+        size_t needed_scratch = (num_channels + num_outputs + 1) * total_floats;
         if (mixer_channel_scratch_.size() < needed_scratch) {
             mixer_channel_scratch_.resize(needed_scratch, 0.0f);
         }
@@ -850,6 +864,7 @@ namespace audio {
         for (size_t ci = 0; ci < num_channels; ++ci) {
             const auto& ch_entry = snap->channels[ci];
             float* dst = channel_buf(ci);
+            bool boosted = false; // any gain above 100% on the way through this channel
 
             // Sum attached inputs
             for (const auto& iref : ch_entry.inputs) {
@@ -858,7 +873,7 @@ namespace audio {
                     ? 0.0f : (g_ctrl ? g_ctrl->volume.load(std::memory_order_relaxed) : 1.0f);
                 float ch_in_gain = (iref.channel_gain && iref.channel_gain->muted.load(std::memory_order_relaxed))
                     ? 0.0f : (iref.channel_gain ? iref.channel_gain->volume.load(std::memory_order_relaxed) : 1.0f);
-                float combined_gain = global_gain * ch_in_gain;
+                float combined_gain = ch_entry.inputs_open ? global_gain * ch_in_gain : 0.0f;
 
                 const float* src = input_ptrs[iref.input_index];
                 if (!src) {
@@ -870,6 +885,7 @@ namespace audio {
                 if (prev_gain == 0.0f && combined_gain == 0.0f) {
                     continue;
                 }
+                boosted = boosted || prev_gain > 1.0f || combined_gain > 1.0f;
 
                 float g = prev_gain;
                 const float step = (combined_gain - prev_gain) / static_cast<float>(frame_count);
@@ -884,39 +900,71 @@ namespace audio {
             }
 
             // Sum upstream channels
-            for (size_t src_ci : ch_entry.source_channel_indices) {
-                const float* src = channel_buf(src_ci);
-                for (size_t k = 0; k < total_floats; ++k) {
-                    dst[k] += src[k];
+            for (const auto& source : ch_entry.sources) {
+                const float* src = channel_buf(source.channel_index);
+                const float to = source.open ? 1.0f : 0.0f;
+                float g = source.gate->smoothed_gain;
+                source.gate->smoothed_gain = to;
+                if (g == 1.0f && to == 1.0f) {
+                    for (size_t k = 0; k < total_floats; ++k) {
+                        dst[k] += src[k];
+                    }
+                } else if (g != 0.0f || to != 0.0f) {
+                    const float step = (to - g) / static_cast<float>(frame_count);
+                    for (uint32_t f = 0; f < frame_count; ++f) {
+                        g += step;
+                        for (uint32_t c = 0; c < channel_count_; ++c) {
+                            dst[(size_t)f * channel_count_ + c] += src[(size_t)f * channel_count_ + c] * g;
+                        }
+                    }
                 }
             }
 
-            // Apply channel gain/mute with per-tick ramping, soft-limit, and compute VU peak
+            // Apply channel gain/mute with per-tick ramping, limit, and compute VU peak
             float target_ch_gain = ch_entry.channel->Muted() ? 0.0f : ch_entry.channel->Volume();
             float cg = ch_entry.channel->SmoothedGain();
+            boosted = boosted || cg > 1.0f || target_ch_gain > 1.0f;
             const float cstep = (target_ch_gain - cg) / static_cast<float>(frame_count);
             float peak = 0.0f;
             for (uint32_t f = 0; f < frame_count; ++f) {
                 cg += cstep;
                 size_t base = (size_t)f * channel_count_;
-                for (uint32_t c = 0; c < channel_count_; ++c) {
-                    float s = SoftLimit(dst[base + c] * cg);
-                    dst[base + c] = s;
-                    float a = std::fabs(s);
-                    if (a > peak) peak = a;
-                }
+                for (uint32_t c = 0; c < channel_count_; ++c) dst[base + c] *= cg;
+            }
+            ch_entry.channel->limiter.Process(dst, frame_count, channel_count_, boosted);
+            for (size_t k = 0; k < total_floats; ++k) {
+                dst[k] = SoftLimit(dst[k]);
+                peak = std::max(peak, std::fabs(dst[k]));
             }
             ch_entry.channel->SetSmoothedGain(target_ch_gain);
             ch_entry.channel->SetPeakLevel(peak);
 
+            // Channels mixed from this one read `dst` later, so solo fades a copy
+            const float* sent = dst;
+            const float gate_to = ch_entry.outputs_open ? 1.0f : 0.0f;
+            float gate = ch_entry.channel->output_gate;
+            if (gate != 1.0f || gate_to != 1.0f) {
+                float* faded = output_buf(num_outputs);
+                const float step = (gate_to - gate) / static_cast<float>(frame_count);
+                for (uint32_t f = 0; f < frame_count; ++f) {
+                    // Exactly silent, whatever the rounding of the steps
+                    gate = f + 1 == frame_count ? gate_to : gate + step;
+                    for (uint32_t c = 0; c < channel_count_; ++c) {
+                        faded[(size_t)f * channel_count_ + c] = dst[(size_t)f * channel_count_ + c] * gate;
+                    }
+                }
+                ch_entry.channel->output_gate = gate_to;
+                sent = faded;
+            }
+
             // Invoke lock-free network tap (if any)
-            ch_entry.channel->InvokeTap(dst, frame_count);
+            ch_entry.channel->InvokeTap(sent, frame_count);
 
             // Accumulate into attached outputs
             for (size_t oi : ch_entry.output_indices) {
                 float* out_dst = output_buf(oi);
                 for (size_t k = 0; k < total_floats; ++k) {
-                    out_dst[k] += dst[k];
+                    out_dst[k] += sent[k];
                 }
             }
         }

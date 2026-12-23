@@ -8,6 +8,8 @@ final class DiscoveryClient {
     private var found = false
 
     var onFound: ((_ ip: String, _ audioPort: UInt16, _ receiverName: String) -> Void)?
+    var onWaiting: ((_ message: String) -> Void)? // may still recover by itself
+    var onError: ((_ message: String) -> Void)?
 
     func start() {
         stop()
@@ -21,23 +23,33 @@ final class DiscoveryClient {
 
         do {
             let listener = try NWListener(using: params, on: port)
-            self.listener = listener
+            listener.stateUpdateHandler = { [weak self] newState in
+                switch newState {
+                case .waiting(let error): self?.onWaiting?(error.localizedDescription)
+                case .failed(let error): self?.onError?(error.localizedDescription)
+                default: break
+                }
+            }
             listener.newConnectionHandler = { [weak self] connection in
                 self?.handle(connection)
             }
+            stateLock.lock()
+            self.listener = listener
+            stateLock.unlock()
             listener.start(queue: .global(qos: .userInitiated))
         } catch {
-            print("[discovery] failed to start listener: \(error)")
+            onError?(error.localizedDescription)
         }
     }
 
     func stop() {
-        listener?.cancel()
-        listener = nil
         stateLock.lock()
+        let oldListener = listener
+        listener = nil
         let conns = activeConnections
         activeConnections.removeAll()
         stateLock.unlock()
+        oldListener?.cancel()
         conns.forEach { $0.cancel() }
     }
 
@@ -72,11 +84,17 @@ final class DiscoveryClient {
     }
 
     private static func remoteIP(of connection: NWConnection) -> String? {
-        guard case let .hostPort(host, _) = connection.currentPath?.remoteEndpoint else { return nil }
+        let endpoint = connection.currentPath?.remoteEndpoint ?? connection.endpoint
+        guard case let .hostPort(host, _) = endpoint else { return nil }
         switch host {
-        case .ipv4(let address): return "\(address)"
-        case .ipv6(let address): return "\(address)"
-        default: return nil
+        case .ipv4(let address):
+            return address.debugDescription.split(separator: "%", maxSplits: 1).first.map(String.init)
+        case .ipv6(let address):
+            return address.debugDescription
+        case .name(let hostname, _):
+            return hostname
+        @unknown default:
+            return nil
         }
     }
 }

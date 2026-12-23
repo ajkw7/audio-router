@@ -1,7 +1,9 @@
 #pragma once
 
+#include "audio_dsp.h"
 #include "audio_engine.h"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -35,6 +37,10 @@ namespace audio {
 
         // Mixer thread only
         const float* PullFrames(uint32_t out_frames, uint32_t target_latency_ms);
+        // Audio waiting to be played, averaged over some 100 ms. 0 while there is none.
+        float BufferedMs() const {
+            return buffered_frames.load(std::memory_order_relaxed) * 1000.0f / static_cast<float>(sample_rate);
+        }
         float CurrentRatio() const { return current_ratio.load(std::memory_order_relaxed); }
 
         uint32_t channel_count;
@@ -54,6 +60,7 @@ namespace audio {
         float integral_err = 0.0f;
         uint32_t last_rate_n = 10000;
         std::atomic<float> current_ratio{ 1.0f };
+        std::atomic<float> buffered_frames{ 0.0f };
         float last_frame[2] = { 0.0f, 0.0f };
         std::vector<float> pull_scratch;
         uint32_t pending_frames = 0;
@@ -146,7 +153,8 @@ namespace audio {
 
     class NetworkInputSource : public IInputSource {
     public:
-        NetworkInputSource(uint32_t id, uint32_t device_id, std::string name, uint32_t channels, AudioEngine* engine);
+        NetworkInputSource(uint32_t id, uint32_t device_id, bool persistent_id, std::string name,
+            uint32_t channels, AudioEngine* engine);
         ~NetworkInputSource() override;
 
         NetworkInputSource(const NetworkInputSource&) = delete;
@@ -163,11 +171,13 @@ namespace audio {
         InputStreamBuffer* StreamBuffer() override { return &stream_buf_; }
 
         uint32_t DeviceId() const { return device_id_; }
+        bool PersistentId() const { return persistent_id_; }
         void PushPacketSamples(const float* samples, uint32_t frames);
 
     private:
         uint32_t id_;
         uint32_t device_id_;
+        bool persistent_id_;
         std::string name_;
         uint32_t channel_count_;
         AudioEngine* engine_;
@@ -258,6 +268,7 @@ namespace audio {
         float integral_err_ = 0.0f;
         uint32_t last_rate_n_ = 10000;
         float smoothed_gain_ = 1.0f;
+        PeakLimiter limiter_;
         float last_frame_[2] = { 0.0f, 0.0f };
         std::vector<float> cb_scratch_;
         uint32_t cb_pending_frames_ = 0;
@@ -295,7 +306,12 @@ namespace audio {
         void SetMuted(bool m) { muted_.store(m, std::memory_order_relaxed); }
         bool Muted() const { return muted_.load(std::memory_order_relaxed); }
 
+        void SetSolo(bool s) { solo_ = s; }
+        bool Solo() const { return solo_; }
+
         std::shared_ptr<ControlGain> GetOrCreateInputControl(uint32_t input_id);
+        // Only smoothed_gain is used, to fade the connection when solo opens or closes it.
+        std::shared_ptr<ControlGain> GetOrCreateSourceGate(uint32_t channel_id);
         void SetInputVolume(uint32_t input_id, float volume);
         float InputVolume(uint32_t input_id) const;
         void SetInputMuted(uint32_t input_id, bool muted);
@@ -309,6 +325,9 @@ namespace audio {
         float SmoothedGain() const { return smoothed_gain_; }
         void SetSmoothedGain(float g) { smoothed_gain_ = g; }
 
+        PeakLimiter limiter;       // Mixer-thread-only
+        float output_gate = 1.0f;  // Mixer-thread-only
+
     private:
         uint32_t id_;
         std::string name_;
@@ -318,6 +337,8 @@ namespace audio {
         std::vector<uint32_t> input_ids_;
         std::vector<uint32_t> channel_source_ids_;
         std::unordered_map<uint32_t, std::shared_ptr<ControlGain>> input_controls_;
+        std::unordered_map<uint32_t, std::shared_ptr<ControlGain>> source_gates_;
+        bool solo_ = false;
 
         mutable std::mutex tap_mutex_;
         std::shared_ptr<const TapFn> tap_;
@@ -338,12 +359,20 @@ namespace audio {
             size_t input_index = 0;
             std::shared_ptr<ControlGain> channel_gain;
         };
+        struct ChannelSourceRef {
+            size_t channel_index = 0;
+            std::shared_ptr<ControlGain> gate;
+            bool open = true;
+        };
         struct ChannelEntry {
             uint32_t id = 0;
             std::shared_ptr<Channel> channel;
             std::vector<ChannelInputRef> inputs;
-            std::vector<size_t> source_channel_indices;
+            std::vector<ChannelSourceRef> sources;
             std::vector<size_t> output_indices;
+            // What solo lets through
+            bool inputs_open = true;
+            bool outputs_open = true;
         };
         struct OutputEntry {
             uint32_t id = 0;
@@ -367,14 +396,46 @@ namespace audio {
         void* handle_ = nullptr;
     };
 
+    // Packet loss of one stream over the last seconds.
+    class LossWindow {
+    public:
+        void AddReceived(std::chrono::steady_clock::time_point now, uint32_t lost_before);
+        float Percent(std::chrono::steady_clock::time_point now) const;
+
+    private:
+        static constexpr int64_t kSeconds = 10;
+        struct Bucket {
+            int64_t second = -kSeconds;
+            uint32_t received = 0;
+            uint32_t lost = 0;
+        };
+        std::array<Bucket, kSeconds> buckets_{};
+    };
+
     struct NetworkStreamTracker {
+        // A stream belongs to the address it started from. Another address can only take over once
+        // the owner has been silent this long, for example because its DHCP lease changed.
+        static constexpr std::chrono::seconds kSourceTimeout{ 3 };
+        // So many late packets in a row, 100 ms of audio, are a restarted sender.
+        static constexpr uint32_t kRestartPackets = 20;
+
+        bool has_source = false;
+        uint32_t source_ip = 0;
         bool has_seq = false;
         uint32_t last_seq = 0;
+        uint64_t last_timestamp_us = 0;
+        uint32_t late_run = 0;      // late packets in a row, in rising order
+        uint32_t last_late_seq = 0;
+        uint32_t lost_before = 0; // packets missing before the one just accepted
         float last_frame[2] = { 0.0f, 0.0f };
         std::chrono::steady_clock::time_point last_seen{};
 
+        // Call for every packet, before ProcessPacket. Returns false if the packet must be ignored.
+        bool AcceptSource(uint32_t ip, std::chrono::steady_clock::time_point now);
+        // Returns false for a late or doubled packet. If the server has a key, the timestamp must
+        // have passed its ReplayGuard.
         bool ProcessPacket(uint32_t seq, const float* samples, uint32_t frame_count,
-            std::vector<float>& gap_frames_out);
+            std::vector<float>& gap_frames_out, uint64_t timestamp_us = 0);
     };
 
 #ifdef _WIN32

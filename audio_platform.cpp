@@ -1,14 +1,16 @@
 #include "audio_internal.h"
+#include "config_store.h"
+#include "default_devices.h"
 
 #include <algorithm>
 #include <array>
 #include <cctype>
 #include <condition_variable>
+#include <functional>
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
 #include <mutex>
-#include <set>
 #include <string>
 #include <thread>
 #include <utility>
@@ -45,7 +47,13 @@ class __declspec(uuid("870af99c-171d-4f9e-af0d-e63df40c2bc9")) CPolicyConfigClie
 #elif defined(__APPLE__)
 #include <CoreAudio/CoreAudio.h>
 #include <CoreFoundation/CoreFoundation.h>
+#include <libproc.h>
+#include <unistd.h>
 #elif defined(__linux__)
+#include <cerrno>
+#include <fcntl.h>
+#include <fstream>
+#include <spawn.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -345,14 +353,14 @@ namespace audio {
     // -------------------------------------------------------------------------
 
 #ifdef _WIN32
-    static std::wstring GetDefaultPlaybackDeviceIdW() {
+    static std::wstring GetDefaultPlaybackDeviceIdW(ERole role) {
         ComPtr<IMMDeviceEnumerator> enumerator;
         if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
             __uuidof(IMMDeviceEnumerator), (void**)enumerator.GetAddressOf()))) {
             return L"";
         }
         ComPtr<IMMDevice> device;
-        if (FAILED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, device.GetAddressOf()))) {
+        if (FAILED(enumerator->GetDefaultAudioEndpoint(eRender, role, device.GetAddressOf()))) {
             return L"";
         }
         LPWSTR id = nullptr;
@@ -362,7 +370,8 @@ namespace audio {
         return result;
     }
 
-    static bool SetDefaultPlaybackDeviceW(const std::wstring& device_id) {
+    static bool SetDefaultPlaybackDeviceW(const std::wstring& device_id,
+        std::initializer_list<ERole> roles) {
         if (device_id.empty()) return false;
         ComPtr<IPolicyConfig> policy_config;
         if (FAILED(CoCreateInstance(__uuidof(CPolicyConfigClient), nullptr, CLSCTX_ALL,
@@ -371,7 +380,7 @@ namespace audio {
             return false;
         }
         bool all_ok = true;
-        for (ERole role : { eConsole, eMultimedia, eCommunications }) {
+        for (ERole role : roles) {
             HRESULT hr = policy_config->SetDefaultEndpoint(device_id.c_str(), role);
             if (FAILED(hr)) {
                 std::cerr << "[audio] SetDefaultEndpoint failed for role " << (int)role
@@ -382,16 +391,46 @@ namespace audio {
         return all_ok;
     }
 
+    static DefaultDevices WindowsDefaultDevices() {
+        using Role = DefaultDevices::Role;
+        DefaultDevices devices;
+        devices.get = [](Role role) {
+            return WStringToUtf8(GetDefaultPlaybackDeviceIdW(
+                role == Role::Communications ? eCommunications : eConsole));
+        };
+        devices.set = [](Role role, const std::string& device_id) {
+            const std::wstring id = Utf8ToWString(device_id);
+            return role == Role::Communications
+                ? SetDefaultPlaybackDeviceW(id, { eCommunications })
+                : SetDefaultPlaybackDeviceW(id, { eConsole, eMultimedia });
+        };
+        return devices;
+    }
+
     static bool IsVirtualCableDeviceName(const std::string& name) {
         return name.find("VB-Audio Virtual Cable") != std::string::npos ||
                name.find("CABLE Input") != std::string::npos ||
                name.find("CABLE Output") != std::string::npos;
     }
 #elif defined(__APPLE__)
+    // Empty if there is no such process. A crashed owner's pid may belong to another program now.
+    static std::string ProcessNameForPid(uint32_t pid) {
+        char name[256] = {};
+        return proc_name(static_cast<int>(pid), name, sizeof(name)) > 0 ? name : "";
+    }
+
     static bool IsVirtualCableDeviceName(const std::string& name) {
         return name.find("BlackHole") != std::string::npos;
     }
 #elif defined(__linux__)
+    // Empty if there is no such process. A crashed owner's pid may belong to another program now.
+    static std::string ProcessNameForPid(uint32_t pid) {
+        std::string name;
+        std::ifstream comm("/proc/" + std::to_string(pid) + "/comm");
+        std::getline(comm, name);
+        return name;
+    }
+
     static bool IsValidPulseSinkName(const std::string& s) {
         if (s.empty() || s.size() > 256) return false;
         for (unsigned char c : s) {
@@ -402,25 +441,25 @@ namespace audio {
 
     static int RunPactl(const std::vector<const char*>& args, std::string* stdout_out = nullptr) {
         int pipefd[2] = { -1, -1 };
-        if (stdout_out && pipe(pipefd) != 0) return -1;
+        if (stdout_out && pipe2(pipefd, O_CLOEXEC) != 0) return -1;
 
-        pid_t pid = fork();
-        if (pid < 0) {
+        std::vector<char*> argv;
+        argv.reserve(args.size() + 1);
+        for (const char* a : args) argv.push_back(const_cast<char*>(a));
+        argv.push_back(nullptr);
+
+        // Not fork: other threads may hold locks, such as the allocator's, that the child would wait for.
+        posix_spawn_file_actions_t actions;
+        int err = posix_spawn_file_actions_init(&actions);
+        pid_t pid = -1;
+        if (err == 0) {
+            if (stdout_out) err = posix_spawn_file_actions_adddup2(&actions, pipefd[1], STDOUT_FILENO);
+            if (err == 0) err = posix_spawnp(&pid, "pactl", &actions, nullptr, argv.data(), environ);
+            posix_spawn_file_actions_destroy(&actions);
+        }
+        if (err != 0) {
             if (stdout_out) { close(pipefd[0]); close(pipefd[1]); }
             return -1;
-        }
-        if (pid == 0) {
-            if (stdout_out) {
-                close(pipefd[0]);
-                dup2(pipefd[1], STDOUT_FILENO);
-                close(pipefd[1]);
-            }
-            std::vector<char*> argv;
-            argv.reserve(args.size() + 1);
-            for (const char* a : args) argv.push_back(const_cast<char*>(a));
-            argv.push_back(nullptr);
-            execvp("pactl", argv.data());
-            _exit(127);
         }
 
         if (stdout_out) {
@@ -428,8 +467,8 @@ namespace audio {
             stdout_out->clear();
             char buf[256];
             ssize_t n = 0;
-            while ((n = read(pipefd[0], buf, sizeof(buf))) > 0) {
-                stdout_out->append(buf, (size_t)n);
+            while ((n = read(pipefd[0], buf, sizeof(buf))) > 0 || (n < 0 && errno == EINTR)) {
+                if (n > 0) stdout_out->append(buf, (size_t)n);
             }
             close(pipefd[0]);
             while (!stdout_out->empty() &&
@@ -439,7 +478,9 @@ namespace audio {
         }
 
         int status = 0;
-        if (waitpid(pid, &status, 0) < 0) return -1;
+        while (waitpid(pid, &status, 0) < 0) {
+            if (errno != EINTR) return -1;
+        }
         return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
     }
 #endif
@@ -478,68 +519,104 @@ namespace audio {
             return false;
         }
 
-        std::wstring previous = GetDefaultPlaybackDeviceIdW();
-        if (!SetDefaultPlaybackDeviceW(found->id.wasapi)) return false;
-
-        virtual_cable_previous_default_ = WStringToUtf8(previous);
+        if (!WindowsDefaultDevices().SwitchTo(WStringToUtf8(found->id.wasapi), *router_journal_)) {
+            return false;
+        }
         virtual_cable_active_ = true;
         return true;
     }
 #elif defined(__APPLE__)
-    bool AudioEngine::EnableVirtualCableMac() {
-        AudioObjectPropertyAddress addr{ kAudioHardwarePropertyDevices,
+    // Devices are identified by UID: an AudioObjectID changes when coreaudiod restarts.
+    static DefaultDevices MacDefaultDevices() {
+        static constexpr AudioObjectPropertyAddress kDefaultOutput{ kAudioHardwarePropertyDefaultOutputDevice,
             kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
-        UInt32 data_size = 0;
-        if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &addr, 0, nullptr, &data_size) != noErr) {
-            return false;
-        }
-        std::vector<AudioObjectID> device_ids(data_size / sizeof(AudioObjectID));
-        if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, 0, nullptr, &data_size,
-            device_ids.data()) != noErr) {
-            return false;
-        }
-
-        AudioObjectID cable_id = kAudioObjectUnknown;
-        for (AudioObjectID id : device_ids) {
-            AudioObjectPropertyAddress name_addr{ kAudioObjectPropertyName,
+        DefaultDevices devices;
+        devices.get = [](DefaultDevices::Role role) -> std::string {
+            if (role == DefaultDevices::Role::Communications) return {}; // macOS has one default
+            AudioObjectID id = kAudioObjectUnknown;
+            UInt32 size = sizeof(id);
+            if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &kDefaultOutput, 0, nullptr,
+                    &size, &id) != noErr || id == kAudioObjectUnknown) {
+                return {};
+            }
+            AudioObjectPropertyAddress uid_addr{ kAudioDevicePropertyDeviceUID,
                 kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
-            CFStringRef name_ref = nullptr;
-            UInt32 name_size = sizeof(name_ref);
-            if (AudioObjectGetPropertyData(id, &name_addr, 0, nullptr, &name_size, &name_ref) != noErr
-                || !name_ref) {
-                continue;
+            CFStringRef uid = nullptr;
+            size = sizeof(uid);
+            if (AudioObjectGetPropertyData(id, &uid_addr, 0, nullptr, &size, &uid) != noErr || !uid) {
+                return {};
             }
             char buf[256] = {};
-            CFStringGetCString(name_ref, buf, sizeof(buf), kCFStringEncodingUTF8);
-            CFRelease(name_ref);
-            if (IsVirtualCableDeviceName(std::string(buf))) { cable_id = id; break; }
-        }
-        if (cable_id == kAudioObjectUnknown) {
+            const bool ok = CFStringGetCString(uid, buf, sizeof(buf), kCFStringEncodingUTF8);
+            CFRelease(uid);
+            return ok ? buf : "";
+        };
+        devices.set = [](DefaultDevices::Role role, const std::string& device_uid) {
+            if (role == DefaultDevices::Role::Communications) return true;
+            CFStringRef uid = CFStringCreateWithCString(nullptr, device_uid.c_str(), kCFStringEncodingUTF8);
+            if (!uid) return false;
+            AudioObjectPropertyAddress translate_addr{ kAudioHardwarePropertyTranslateUIDToDevice,
+                kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
+            AudioObjectID id = kAudioObjectUnknown;
+            UInt32 size = sizeof(id);
+            const OSStatus found = AudioObjectGetPropertyData(kAudioObjectSystemObject, &translate_addr,
+                sizeof(uid), &uid, &size, &id);
+            CFRelease(uid);
+            // An unplugged device gives kAudioObjectUnknown rather than an error.
+            if (found != noErr || id == kAudioObjectUnknown) return false;
+            return AudioObjectSetPropertyData(kAudioObjectSystemObject, &kDefaultOutput, 0, nullptr,
+                sizeof(id), &id) == noErr;
+        };
+        return devices;
+    }
+
+    bool AudioEngine::EnableVirtualCableMac() {
+        const auto devices = EnumeratePlaybackDevices();
+        const auto cable = std::find_if(devices.begin(), devices.end(),
+            [](const DeviceInfo& d) { return IsVirtualCableDeviceName(d.name); });
+        if (cable == devices.end()) {
             std::cerr << "[audio] EnableVirtualCable: no BlackHole device found\n";
             return false;
         }
-
-        AudioObjectPropertyAddress default_addr{ kAudioHardwarePropertyDefaultOutputDevice,
-            kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
-        AudioObjectID previous_id = kAudioObjectUnknown;
-        UInt32 previous_size = sizeof(previous_id);
-        AudioObjectGetPropertyData(kAudioObjectSystemObject, &default_addr, 0, nullptr,
-            &previous_size, &previous_id);
-
-        if (AudioObjectSetPropertyData(kAudioObjectSystemObject, &default_addr, 0, nullptr,
-            sizeof(cable_id), &cable_id) != noErr) {
-            return false;
-        }
-
-        virtual_cable_previous_default_ = std::to_string(previous_id);
+        if (!MacDefaultDevices().SwitchTo(cable->id.coreaudio, *router_journal_)) return false;
         virtual_cable_active_ = true;
         return true;
     }
 #elif defined(__linux__)
+    static constexpr const char* kLinuxCableSink = "audiorouter_cable";
+
+    static DefaultDevices LinuxDefaultDevices() {
+        return {
+            [](DefaultDevices::Role role) -> std::string {
+                if (role == DefaultDevices::Role::Communications) return {}; // there is one default
+                std::string sink;
+                RunPactl({ "pactl", "get-default-sink" }, &sink);
+                return IsValidPulseSinkName(sink) ? sink : std::string{};
+            },
+            [](DefaultDevices::Role role, const std::string& device_id) -> bool {
+                if (role == DefaultDevices::Role::Communications) return true;
+                if (!IsValidPulseSinkName(device_id)) return false;
+                return RunPactl({ "pactl", "set-default-sink", device_id.c_str() }) == 0;
+            }
+        };
+    }
+
+    // A crash leaves the null sink loaded, and its module index is lost.
+    static void UnloadLeftoverCableModules() {
+        std::string modules;
+        if (RunPactl({ "pactl", "list", "short", "modules" }, &modules) != 0) return;
+        for (const std::string& index : CableModuleIndexes(modules, kLinuxCableSink)) {
+            RunPactl({ "pactl", "unload-module", index.c_str() });
+        }
+    }
+
     bool AudioEngine::EnableVirtualCableLinux() {
-        std::string previous_sink;
-        RunPactl({ "pactl", "get-default-sink" }, &previous_sink);
-        if (!IsValidPulseSinkName(previous_sink)) previous_sink.clear();
+        if (router_journal_->ReadOnly()) return false;
+        // Read before the sink is added, because the sound server may switch to a new sink by itself.
+        DefaultDevices devices = LinuxDefaultDevices();
+        devices.get = [before = devices.get(DefaultDevices::Role::Main)](DefaultDevices::Role role) {
+            return role == DefaultDevices::Role::Main ? before : std::string{};
+        };
 
         std::string mod_out;
         int rc = RunPactl({
@@ -555,14 +632,13 @@ namespace audio {
             return false;
         }
 
-        if (RunPactl({ "pactl", "set-default-sink", "audiorouter_cable" }) != 0) {
-            std::cerr << "[audio] EnableVirtualCable: pactl set-default-sink failed\n";
+        if (!devices.SwitchTo(kLinuxCableSink, *router_journal_)) {
+            std::cerr << "[audio] EnableVirtualCable: could not switch the default sink\n";
             std::string mod_str = std::to_string(module_index);
             RunPactl({ "pactl", "unload-module", mod_str.c_str() });
             return false;
         }
 
-        virtual_cable_previous_default_ = previous_sink;
         virtual_cable_module_index_ = module_index;
         virtual_cable_active_ = true;
         return true;
@@ -586,21 +662,11 @@ namespace audio {
         if (!virtual_cable_active_) return;
 
 #ifdef _WIN32
-        if (!virtual_cable_previous_default_.empty()) {
-            SetDefaultPlaybackDeviceW(Utf8ToWString(virtual_cable_previous_default_));
-        }
+        WindowsDefaultDevices().Restore(*router_journal_);
 #elif defined(__APPLE__)
-        if (!virtual_cable_previous_default_.empty()) {
-            AudioObjectID previous_id = (AudioObjectID)std::stoul(virtual_cable_previous_default_);
-            AudioObjectPropertyAddress default_addr{ kAudioHardwarePropertyDefaultOutputDevice,
-                kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
-            AudioObjectSetPropertyData(kAudioObjectSystemObject, &default_addr, 0, nullptr,
-                sizeof(previous_id), &previous_id);
-        }
+        MacDefaultDevices().Restore(*router_journal_);
 #elif defined(__linux__)
-        if (IsValidPulseSinkName(virtual_cable_previous_default_)) {
-            RunPactl({ "pactl", "set-default-sink", virtual_cable_previous_default_.c_str() });
-        }
+        LinuxDefaultDevices().Restore(*router_journal_);
         if (virtual_cable_module_index_ >= 0) {
             std::string mod_str = std::to_string(virtual_cable_module_index_);
             RunPactl({ "pactl", "unload-module", mod_str.c_str() });
@@ -608,7 +674,6 @@ namespace audio {
         }
 #endif
 
-        virtual_cable_previous_default_.clear();
         virtual_cable_active_ = false;
     }
 
@@ -678,6 +743,29 @@ namespace audio {
             return name;
         }
 
+        bool DescribeSession(IAudioSessionControl* ctrl, const std::string& endpoint,
+            config::MutedSession* out) {
+            ComPtr<IAudioSessionControl2> ctrl2;
+            AudioSessionState state;
+            DWORD pid = 0;
+            if (FAILED(ctrl->QueryInterface(IID_PPV_ARGS(ctrl2.GetAddressOf()))) ||
+                FAILED(ctrl2->GetState(&state)) || state == AudioSessionStateExpired ||
+                FAILED(ctrl2->GetProcessId(&pid))) return false;
+
+            auto take = [](LPWSTR s) {
+                std::string str = s ? WStringToUtf8(s) : std::string();
+                CoTaskMemFree(s);
+                return str;
+            };
+            LPWSTR id = nullptr;
+            out->endpoint = endpoint;
+            out->instance = SUCCEEDED(ctrl2->GetSessionInstanceIdentifier(&id)) ? take(id) : "";
+            if (out->instance.empty()) out->instance = "pid:" + std::to_string(pid);
+            id = nullptr;
+            out->session = SUCCEEDED(ctrl2->GetSessionIdentifier(&id)) ? take(id) : "";
+            return true;
+        }
+
         class SessionNotificationClient : public IAudioSessionNotification {
         public:
             SessionNotificationClient(std::atomic<bool>* dirty_flag, std::mutex* cv_mutex,
@@ -718,6 +806,73 @@ namespace audio {
             std::mutex* cv_mutex_;
             std::condition_variable* cv_;
         };
+
+        // Calls fn for every audio session of every active playback device.
+        void ForEachPlaybackSession(
+            const std::function<void(const config::MutedSession&, IAudioSessionControl*)>& fn) {
+            ComPtr<IMMDeviceEnumerator> enumerator;
+            if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                __uuidof(IMMDeviceEnumerator), (void**)enumerator.GetAddressOf()))) return;
+            ComPtr<IMMDeviceCollection> collection;
+            if (FAILED(enumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE,
+                collection.GetAddressOf()))) return;
+
+            UINT dev_count = 0;
+            collection->GetCount(&dev_count);
+            for (UINT d = 0; d < dev_count; ++d) {
+                ComPtr<IMMDevice> device;
+                if (FAILED(collection->Item(d, device.GetAddressOf()))) continue;
+                LPWSTR ep_id = nullptr;
+                if (FAILED(device->GetId(&ep_id)) || !ep_id) continue;
+                const std::string endpoint = WStringToUtf8(ep_id);
+                CoTaskMemFree(ep_id);
+
+                ComPtr<IAudioSessionManager2> mgr;
+                if (FAILED(device->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL,
+                    nullptr, (void**)mgr.GetAddressOf()))) continue;
+                ComPtr<IAudioSessionEnumerator> session_enum;
+                if (FAILED(mgr->GetSessionEnumerator(session_enum.GetAddressOf()))) continue;
+
+                int count = 0;
+                session_enum->GetCount(&count);
+                for (int i = 0; i < count; ++i) {
+                    ComPtr<IAudioSessionControl> ctrl;
+                    if (FAILED(session_enum->GetSession(i, ctrl.GetAddressOf()))) continue;
+                    config::MutedSession session;
+                    if (!DescribeSession(ctrl.Get(), endpoint, &session)) continue;
+                    fn(session, ctrl.Get());
+                }
+            }
+        }
+
+        // Unmutes the sessions listed in the journal. Those whose app is not running stay listed.
+        // Returns the number unmuted.
+        size_t UnmuteJournaledSessions(config::RouterStateJournal& journal) {
+            auto saved = journal.Get().muted_sessions;
+            if (saved.empty()) return 0;
+
+            std::vector<config::MutedSession> live;
+            std::vector<ComPtr<IAudioSessionControl>> controls;
+            ForEachPlaybackSession([&](const config::MutedSession& session, IAudioSessionControl* ctrl) {
+                live.push_back(session);
+                controls.emplace_back(ctrl);
+            });
+
+            const size_t before = saved.size();
+            size_t unmuted = 0;
+            for (size_t i : config::TakeSessionsToUnmute(saved, live)) {
+                ComPtr<ISimpleAudioVolume> vol;
+                if (SUCCEEDED(controls[i].As(&vol)) && SUCCEEDED(vol->SetMute(FALSE, &kBlockEventContext))) {
+                    ++unmuted;
+                } else {
+                    saved.push_back(live[i]);
+                }
+            }
+            if (unmuted > 0 || saved.size() != before) {
+                journal.Update([&](config::RouterState& st) { st.muted_sessions = saved; });
+            }
+            return unmuted;
+        }
     }
 
     struct AudioEngine::SessionBlockerImpl {
@@ -729,6 +884,7 @@ namespace audio {
         std::mutex cv_mutex;
         std::condition_variable cv;
         std::thread worker_thread;
+        std::shared_ptr<config::RouterStateJournal> journal;
     };
 
     namespace {
@@ -737,7 +893,6 @@ namespace audio {
             bool co_inited = SUCCEEDED(hr_co);
 
             std::vector<std::pair<ComPtr<IAudioSessionManager2>, ComPtr<SessionNotificationClient>>> registered_managers;
-            std::set<std::pair<std::wstring, std::wstring>> muted_sessions;
             const DWORD self_pid = GetCurrentProcessId();
 
             auto unregister_all = [&]() {
@@ -771,6 +926,7 @@ namespace audio {
                     return;
                 }
 
+                auto muted_sessions = impl->journal->Get().muted_sessions;
                 uint32_t current_blocked = 0;
                 for (UINT d = 0; d < dev_count; ++d) {
                     ComPtr<IMMDevice> device;
@@ -781,7 +937,7 @@ namespace audio {
 
                     LPWSTR ep_id = nullptr;
                     if (FAILED(device->GetId(&ep_id)) || !ep_id) continue;
-                    std::wstring ep_w(ep_id);
+                    const std::string endpoint = WStringToUtf8(ep_id);
                     CoTaskMemFree(ep_id);
 
                     ComPtr<IAudioSessionManager2> mgr;
@@ -816,14 +972,8 @@ namespace audio {
                         if (FAILED(ctrl2->GetProcessId(&pid))) continue;
                         if (pid == self_pid) continue;
 
-                        LPWSTR inst_id = nullptr;
-                        std::wstring inst_w;
-                        if (SUCCEEDED(ctrl2->GetSessionInstanceIdentifier(&inst_id)) && inst_id) {
-                            inst_w = inst_id;
-                            CoTaskMemFree(inst_id);
-                        } else {
-                            inst_w = L"pid:" + std::to_wstring(pid);
-                        }
+                        config::MutedSession session;
+                        if (!DescribeSession(ctrl.Get(), endpoint, &session)) continue;
 
                         ComPtr<ISimpleAudioVolume> vol;
                         if (FAILED(ctrl.As(&vol))) continue;
@@ -831,13 +981,27 @@ namespace audio {
                         BOOL is_muted = FALSE;
                         if (FAILED(vol->GetMute(&is_muted))) continue;
 
-                        std::pair<std::wstring, std::wstring> key{ ep_w, inst_w };
+                        auto same_instance = [&](const config::MutedSession& m) {
+                            return m.endpoint == session.endpoint && m.instance == session.instance;
+                        };
+                        // An app that restarts comes back muted, because Windows remembers it.
+                        auto ours = [&](const config::MutedSession& m) {
+                            return same_instance(m) || (m.endpoint == session.endpoint &&
+                                !m.session.empty() && m.session == session.session);
+                        };
                         if (!is_muted) {
-                            if (SUCCEEDED(vol->SetMute(TRUE, &kBlockEventContext))) {
-                                muted_sessions.insert(key);
-                                ++current_blocked;
+                            // Record the session first, so a crash can never leave it muted for good.
+                            if (std::none_of(muted_sessions.begin(), muted_sessions.end(), same_instance)) {
+                                if (!impl->journal->Update([&](config::RouterState& st) {
+                                        st.muted_sessions.push_back(session);
+                                    })) {
+                                    std::cerr << "[audio] session not muted: could not save router state\n";
+                                    continue;
+                                }
+                                muted_sessions.push_back(session);
                             }
-                        } else if (muted_sessions.count(key)) {
+                            if (SUCCEEDED(vol->SetMute(TRUE, &kBlockEventContext))) ++current_blocked;
+                        } else if (std::any_of(muted_sessions.begin(), muted_sessions.end(), ours)) {
                             ++current_blocked;
                         }
                     }
@@ -861,60 +1025,7 @@ namespace audio {
 
             unregister_all();
 
-            if (!muted_sessions.empty()) {
-                ComPtr<IMMDeviceEnumerator> enumerator;
-                if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
-                    __uuidof(IMMDeviceEnumerator), (void**)enumerator.GetAddressOf()))) {
-                    ComPtr<IMMDeviceCollection> collection;
-                    if (SUCCEEDED(enumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE,
-                        collection.GetAddressOf()))) {
-                        UINT dev_count = 0;
-                        collection->GetCount(&dev_count);
-                        for (UINT d = 0; d < dev_count; ++d) {
-                            ComPtr<IMMDevice> device;
-                            if (FAILED(collection->Item(d, device.GetAddressOf()))) continue;
-                            LPWSTR ep_id = nullptr;
-                            if (FAILED(device->GetId(&ep_id)) || !ep_id) continue;
-                            std::wstring ep_w(ep_id);
-                            CoTaskMemFree(ep_id);
-
-                            ComPtr<IAudioSessionManager2> mgr;
-                            if (FAILED(device->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL,
-                                nullptr, (void**)mgr.GetAddressOf()))) continue;
-                            ComPtr<IAudioSessionEnumerator> session_enum;
-                            if (FAILED(mgr->GetSessionEnumerator(session_enum.GetAddressOf()))) continue;
-
-                            int count = 0;
-                            session_enum->GetCount(&count);
-                            for (int i = 0; i < count; ++i) {
-                                ComPtr<IAudioSessionControl> ctrl;
-                                if (FAILED(session_enum->GetSession(i, ctrl.GetAddressOf()))) continue;
-                                ComPtr<IAudioSessionControl2> ctrl2;
-                                if (FAILED(ctrl.As(&ctrl2))) continue;
-                                DWORD pid = 0;
-                                if (FAILED(ctrl2->GetProcessId(&pid))) continue;
-
-                                LPWSTR inst_id = nullptr;
-                                std::wstring inst_w;
-                                if (SUCCEEDED(ctrl2->GetSessionInstanceIdentifier(&inst_id)) && inst_id) {
-                                    inst_w = inst_id;
-                                    CoTaskMemFree(inst_id);
-                                } else {
-                                    inst_w = L"pid:" + std::to_wstring(pid);
-                                }
-
-                                if (muted_sessions.count({ ep_w, inst_w })) {
-                                    ComPtr<ISimpleAudioVolume> vol;
-                                    if (SUCCEEDED(ctrl.As(&vol))) {
-                                        vol->SetMute(FALSE, &kBlockEventContext);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                muted_sessions.clear();
-            }
+            UnmuteJournaledSessions(*impl->journal);
 
             impl->blocked_count.store(0, std::memory_order_relaxed);
             if (co_inited) {
@@ -946,12 +1057,14 @@ namespace audio {
             if (session_blocker_ && session_blocker_->running.load(std::memory_order_acquire)) {
                 return true;
             }
+            if (router_journal_->ReadOnly()) return false;
             if (VirtualCableInstalled() && !VirtualCableActive()) {
                 if (EnableVirtualCable()) {
                     vcable_auto_enabled_ = true;
                 }
             }
             auto blocker = std::make_shared<SessionBlockerImpl>();
+            blocker->journal = router_journal_;
             blocker->running.store(true, std::memory_order_release);
             SessionBlockerImpl* raw = blocker.get();
             blocker->worker_thread = std::thread([raw]() { SessionBlockerThreadMain(raw); });
@@ -980,6 +1093,69 @@ namespace audio {
         return !enable;
 #endif
     }
+
+    bool AudioEngine::RecoverRouterState(const std::string& path) {
+#ifdef _WIN32
+        router_journal_->SetOwnerPid(GetCurrentProcessId());
+        router_journal_->Open(path);
+        const config::RouterState left = router_journal_->Get();
+        if (left.Empty()) return false;
+        if (left.owner_pid != GetCurrentProcessId() && IsProcessAlive(left.owner_pid) &&
+            ProcessNameForPid(left.owner_pid) == ProcessNameForPid(GetCurrentProcessId())) {
+            // Not a crash: another window is using Router-Only Mode right now.
+            router_journal_->SetReadOnly();
+            return false;
+        }
+
+        const auto playback_devices = EnumeratePlaybackDevices();
+        const bool restored = WindowsDefaultDevices().Restore(*router_journal_, [&](const std::string& id) {
+            return std::any_of(playback_devices.begin(), playback_devices.end(), [&](const DeviceInfo& d) {
+                return IsVirtualCableDeviceName(d.name) && id == WStringToUtf8(d.id.wasapi);
+            });
+        });
+        return UnmuteJournaledSessions(*router_journal_) > 0 || restored;
+#elif defined(__APPLE__) || defined(__linux__)
+        const uint32_t self_pid = static_cast<uint32_t>(getpid());
+        router_journal_->SetOwnerPid(self_pid);
+        router_journal_->Open(path);
+        const config::RouterState left = router_journal_->Get();
+        if (left.Empty()) return false;
+        const std::string owner = ProcessNameForPid(left.owner_pid);
+        if (left.owner_pid != self_pid && !owner.empty() && owner == ProcessNameForPid(self_pid)) {
+            // Not a crash: another AudioRouter is using Router-Only Mode right now.
+            router_journal_->SetReadOnly();
+            return false;
+        }
+#ifdef __APPLE__
+        const auto playback_devices = EnumeratePlaybackDevices();
+        return MacDefaultDevices().Restore(*router_journal_, [&](const std::string& uid) {
+            return std::any_of(playback_devices.begin(), playback_devices.end(), [&](const DeviceInfo& d) {
+                return IsVirtualCableDeviceName(d.name) && uid == d.id.coreaudio;
+            });
+        });
+#else
+        const bool restored = LinuxDefaultDevices().Restore(*router_journal_,
+            [](const std::string& sink) { return sink == kLinuxCableSink; });
+        UnloadLeftoverCableModules();
+        return restored;
+#endif
+#else
+        (void)path;
+        return false;
+#endif
+    }
+
+    bool AudioEngine::RouterStateLocked() const { return router_journal_->ReadOnly(); }
+
+#ifdef _WIN32
+    void AudioEngine::RetryPendingUnmutes() {
+        if (BlockDirectAudio() || router_journal_->ReadOnly()) return;
+        const auto now = std::chrono::steady_clock::now();
+        if (now < next_unmute_retry_) return;
+        next_unmute_retry_ = now + std::chrono::seconds(5);
+        UnmuteJournaledSessions(*router_journal_);
+    }
+#endif
 
     bool AudioEngine::BlockDirectAudio() const {
         return session_blocker_ && session_blocker_->running.load(std::memory_order_acquire);

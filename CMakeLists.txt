@@ -16,6 +16,7 @@ add_library(AudioRouterCore STATIC
     audio_network_server.cpp
     audio_platform.cpp
     network_sender.cpp
+    source_watcher.cpp
     config_store.cpp
 )
 

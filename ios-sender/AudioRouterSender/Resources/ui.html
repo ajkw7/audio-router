@@ -28,6 +28,12 @@
   }
   button.stop { background: #2E1D26; color: #FF95A0; }
   button:active { opacity: 0.85; }
+  .manual { margin-top: 22px; display: flex; gap: 8px; justify-content: center; }
+  .manual input {
+    width: 170px; padding: 9px 12px; border-radius: 14px; border: 1px solid #353242;
+    background: #1F1D28; color: #F5F2F7; font-size: 13px; outline: none;
+  }
+  .manual button { margin-top: 0; padding: 9px 16px; border-radius: 14px; font-size: 13px; }
 </style>
 </head>
 <body>
@@ -37,6 +43,14 @@
     <div id="message">Not started</div>
     <div id="receiver"></div>
     <button id="toggle">Start</button>
+    <div class="manual">
+      <input id="manualIp" type="text" placeholder="Receiver IP (optional)" autocapitalize="none" autocorrect="off">
+      <button id="connectManual">Connect</button>
+    </div>
+    <div class="manual">
+      <input id="lanKey" type="password" placeholder="LAN key (empty: none)" autocapitalize="none" autocorrect="off">
+      <button id="setLanKey">Set</button>
+    </div>
   </div>
   <script>
     var dot = document.getElementById('dot');
@@ -63,6 +77,17 @@
 
     button.addEventListener('click', function () {
       window.webkit.messageHandlers.native.postMessage({ action: 'toggle' });
+    });
+
+    document.getElementById('setLanKey').addEventListener('click', function () {
+      var input = document.getElementById('lanKey');
+      window.webkit.messageHandlers.native.postMessage({ action: 'setLanKey', key: input.value });
+      input.value = '';
+    });
+
+    document.getElementById('connectManual').addEventListener('click', function () {
+      var ip = document.getElementById('manualIp').value.trim();
+      window.webkit.messageHandlers.native.postMessage({ action: 'connectManual', ip: ip });
     });
   </script>
 </body>
