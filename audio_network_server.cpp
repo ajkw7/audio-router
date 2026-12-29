@@ -124,6 +124,7 @@ namespace audio {
         std::unordered_map<uint32_t, NetworkStreamTracker> trackers;
         // Kept while the server runs: a sender can be silent for long before someone replays it.
         std::unordered_map<uint32_t, net::ReplayGuard> replay_guards;
+        std::unordered_map<uint32_t, net::OldPacketRun> old_packet_runs;
 
         std::mutex key_mutex;
         std::shared_ptr<const net::PacketKey> key;
@@ -162,8 +163,14 @@ namespace audio {
             switch (impl->replay_guards[header.device_id].Check(header.timestamp_us, now_us)) {
             case net::ReplayGuard::Result::ClockDiffers:
                 return "its clock differs from this one by more than 5 minutes";
-            case net::ReplayGuard::Result::Old: return ""; // late or doubled on the way
-            case net::ReplayGuard::Result::Fresh: break;
+            case net::ReplayGuard::Result::Old:
+                if (impl->old_packet_runs[header.device_id].AddOld(std::chrono::steady_clock::now())) {
+                    return "its packets are older than ones already received, as if its clock was set back";
+                }
+                return ""; // late or doubled on the way
+            case net::ReplayGuard::Result::Fresh:
+                impl->old_packet_runs[header.device_id].AddFresh();
+                break;
             }
             return nullptr;
         }

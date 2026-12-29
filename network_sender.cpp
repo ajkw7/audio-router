@@ -50,7 +50,6 @@ namespace net {
         std::string device_name;
         uint32_t seq = 0;
         std::chrono::steady_clock::time_point start_time;
-        uint64_t last_signed_us = 0;
         std::mutex key_mutex;
         std::shared_ptr<const PacketKey> key;
 
@@ -72,6 +71,16 @@ namespace net {
             std::mt19937 gen(rd());
             std::uniform_int_distribution<uint32_t> dist(1, 0xFFFFFFFEu);
             return dist(gen);
+        }
+
+        // Outlives the senders: a stream that is stopped and started again continues from here.
+        struct SignedTimes {
+            std::mutex mutex;
+            std::unordered_map<uint32_t, uint64_t> by_device;
+        };
+        SignedTimes& LastSignedTimes() {
+            static SignedTimes times;
+            return times;
         }
 
         void SetStatus(NetworkSender::Impl* impl, NetworkSender::State state, const std::string& message,
@@ -153,9 +162,11 @@ namespace net {
             if (key) {
                 // Receivers refuse a time that they have seen, so two packets never have the same.
                 const auto now = std::chrono::system_clock::now().time_since_epoch();
-                h.timestamp_us = std::max(impl->last_signed_us + 1,
-                    (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(now).count());
-                impl->last_signed_us = h.timestamp_us;
+                const auto now_us = (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(now).count();
+                SignedTimes& times = LastSignedTimes();
+                std::lock_guard<std::mutex> lock(times.mutex);
+                uint64_t& last = times.by_device[impl->device_id];
+                h.timestamp_us = last = NextSignedTime(last, now_us);
             }
 
             size_t packet_len = 0;
@@ -284,6 +295,20 @@ namespace net {
     }
 
     uint32_t NetworkSender::NewDeviceId() { return RandomDeviceId(); }
+
+    uint64_t NetworkSender::LastSignedUs(uint32_t device_id) {
+        SignedTimes& times = LastSignedTimes();
+        std::lock_guard<std::mutex> lock(times.mutex);
+        const auto it = times.by_device.find(device_id);
+        return it == times.by_device.end() ? 0 : it->second;
+    }
+
+    void NetworkSender::RestoreLastSignedUs(uint32_t device_id, uint64_t us) {
+        SignedTimes& times = LastSignedTimes();
+        std::lock_guard<std::mutex> lock(times.mutex);
+        uint64_t& last = times.by_device[device_id];
+        last = std::max(last, us);
+    }
 
     void NetworkSender::SetKey(std::shared_ptr<const PacketKey> key) {
         std::lock_guard<std::mutex> lock(impl_->key_mutex);

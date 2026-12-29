@@ -55,6 +55,7 @@ namespace config {
         std::vector<std::string> outputs;
         std::vector<SavedStream> streams;
         uint32_t sender_id = 0; // id this channel streams under; receivers recognise it
+        uint64_t last_signed_us = 0; // time that its last signed packet carried, or a little later
     };
 
     struct SavedGraphPos {
@@ -79,6 +80,12 @@ namespace config {
     // The indexes in `channels` of the sources of each channel. Falls back to the name, where the last
     // other channel with it counts.
     std::vector<std::vector<size_t>> ResolveChannelSources(const std::vector<SavedChannel>& channels);
+    // Patchbay positions of channels have keys like "channel:3". While AudioRouter runs that is the id
+    // of the channel, in the file its place in AppConfig::channels from 1, because ids are given out
+    // anew in each run. `channel_ids` has the id at each place, or 0. These return the key for the
+    // other side: empty if the channel is gone, unchanged for keys of anything else.
+    std::string PositionKeyForFile(const std::string& key, const std::vector<uint32_t>& channel_ids);
+    std::string PositionKeyFromFile(const std::string& key, const std::vector<uint32_t>& channel_ids);
     bool SaveConfigToFile(const std::string& path, const AppConfig& cfg);
     bool LoadConfigFromFile(const std::string& path, AppConfig* out);
 

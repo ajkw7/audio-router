@@ -1605,6 +1605,22 @@ namespace {
         EXPECT_TRUE(guard.Check(now - 1, now) == Result::Old);
         EXPECT_TRUE(guard.Check(now + 1, now) == Result::Fresh);
 
+        // A sender whose clock is set back goes on from its last time, unless that is too far ahead
+        EXPECT_TRUE(net::NextSignedTime(0, now) == now && net::NextSignedTime(now - 5000, now) == now);
+        EXPECT_TRUE(net::NextSignedTime(now, now) == now + 1);
+        EXPECT_TRUE(net::NextSignedTime(now + 120'000'000, now) == now + 120'000'001);
+        EXPECT_TRUE(net::NextSignedTime(now + window, now) == now);
+        EXPECT_TRUE(guard.Check(net::NextSignedTime(now + window - 1, now), now) == Result::Fresh);
+
+        net::OldPacketRun run;
+        const net::OldPacketRun::TimePoint start{};
+        bool reported = false;
+        for (int ms = 0; ms < 2900; ms += 100) reported |= run.AddOld(start + std::chrono::milliseconds(ms));
+        EXPECT_TRUE(!reported && run.AddOld(start + std::chrono::milliseconds(3000)));
+        run.AddFresh();
+        EXPECT_TRUE(!run.AddOld(start + std::chrono::milliseconds(3100)));
+        EXPECT_TRUE(!run.AddOld(start + std::chrono::seconds(60))); // a single one, much later
+
         net::AnnouncePacket ann;
         ann.needs_key = true;
         auto encoded = net::EncodeAnnounce(ann);
@@ -1614,7 +1630,135 @@ namespace {
         config::AppConfig cfg;
         cfg.lan_key = "a \"quoted\" key";
         config::AppConfig loaded;
+        config::SavedChannel channel;
+        channel.name = "Mix";
+        channel.last_signed_us = now + 1;
+        cfg.channels = { channel };
         EXPECT_TRUE(config::ParseConfigJson(config::SerializeConfigJson(cfg), &loaded) && loaded.lan_key == cfg.lan_key);
+        EXPECT_TRUE(loaded.channels.size() == 1 && loaded.channels[0].last_signed_us == now + 1);
+    }
+
+    template <class F>
+    bool WaitUntil(F done) {
+        // Generous, because only a failing test waits this long.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+        while (!done()) {
+            if (std::chrono::steady_clock::now() > deadline) return false;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        return true;
+    }
+
+    // A sender that is started again after its clock was set back is still heard, and a receiver says
+    // why it refuses one that does not continue from its last time.
+    void TestSenderClockSetBack() {
+        std::cout << "Running TestSenderClockSetBack...\n";
+        constexpr uint16_t kPort = 48989;
+        constexpr uint32_t kId = 0x7171u;
+        const auto key = TestKey(4);
+        audio::AudioEngine server;
+        server.SetAutoStartMixerThread(false);
+        EXPECT_TRUE(server.Init());
+        server.SetNetworkKey(key);
+        EXPECT_TRUE(server.StartNetworkServer("ClockTest", kPort, 48988, true));
+
+        // The last packet before the clock was corrected, two minutes ahead
+        const auto since_1970 = std::chrono::system_clock::now().time_since_epoch();
+        const uint64_t ahead = 120'000'000 +
+            (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(since_1970).count();
+        const std::vector<float> buf(240 * 2, 0.25f);
+        net::AudioPacketHeader h;
+        h.device_id = kId;
+        h.device_name = "Clock";
+        h.frame_count = 240;
+        h.timestamp_us = ahead;
+        net::SocketHandle sock = net::CreateUdpSocket();
+        const sockaddr_in to = net::LoopbackAddress(kPort);
+        auto send = [&] {
+            const auto p = net::EncodeAudioPacket(h, buf.data(), key.get());
+            (void)sendto(sock, reinterpret_cast<const char*>(p.data()), (int)p.size(), 0,
+                reinterpret_cast<const sockaddr*>(&to), sizeof(to));
+        };
+        send();
+        EXPECT_TRUE(WaitUntil([&] { return !server.EnumerateNetworkSenders().empty(); }));
+        const uint32_t input = server.AddNetworkInput(kId);
+        EXPECT_TRUE(input != 0);
+
+        net::NetworkSender::RestoreLastSignedUs(kId, ahead);
+        {
+            net::NetworkSender sender;
+            sender.SetKey(key);
+            EXPECT_TRUE(sender.StartExternal("Clock", "127.0.0.1:" + std::to_string(kPort), kId));
+            for (int i = 0; i < 20; ++i) {
+                sender.PushSamples(buf.data(), 240);
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        EXPECT_TRUE(server.InputBufferAvailableFrames(input) >= 10 * 240);
+        EXPECT_TRUE(net::NetworkSender::LastSignedUs(kId) > ahead);
+        EXPECT_TRUE(server.RefusedNetworkSender().empty());
+
+        h.timestamp_us = ahead - 60'000'000;
+        for (int i = 0; i < 34; ++i) {
+            h.timestamp_us += 5000;
+            send();
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        EXPECT_TRUE(server.RefusedNetworkSender().find("set back") != std::string::npos);
+        net::CloseSocket(sock);
+        server.Shutdown();
+    }
+
+    // -------------------------------------------------------------------------
+    // Patchbay positions follow their channel, whose id is another one in the next run
+    // -------------------------------------------------------------------------
+    void TestChannelPositionKeys() {
+        std::cout << "Running TestChannelPositionKeys...\n";
+        // Channel 1 of 1, 2 and 3 was deleted; the next run numbers the others 1 and 2
+        const std::vector<uint32_t> before{ 2, 3 };
+        const std::vector<uint32_t> after{ 1, 2 };
+        auto next_run = [&](const char* key) {
+            return config::PositionKeyFromFile(config::PositionKeyForFile(key, before), after);
+        };
+        EXPECT_TRUE(next_run("channel:2") == "channel:1" && next_run("channel:3") == "channel:2");
+        EXPECT_TRUE(config::PositionKeyForFile("channel:1", before).empty());
+        // Left over from older versions, or of a channel that could not be created
+        EXPECT_TRUE(config::PositionKeyFromFile("channel:3", after).empty());
+        EXPECT_TRUE(config::PositionKeyFromFile("channel:1", { 0, 1 }).empty());
+        EXPECT_TRUE(config::PositionKeyFromFile("channel:2", { 0, 1 }) == "channel:1");
+        for (const char* other : { "output:Speakers", "source:network:Phone", "channel:Game 1", "channel:" }) {
+            EXPECT_TRUE(next_run(other) == other);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Devices that come back are noticed where the system does not report it
+    // -------------------------------------------------------------------------
+    void TestDeviceListMonitor() {
+        std::cout << "Running TestDeviceListMonitor...\n";
+        auto device = [](const char* name, char id) {
+            audio::DeviceInfo d;
+            d.name = name;
+            std::memset(&d.id, id, sizeof(d.id));
+            return d;
+        };
+        const auto speakers = device("Speakers", 1);
+        const auto headset = device("Headset", 2);
+        const auto mic = device("Mic", 3);
+        audio::DeviceListMonitor monitor;
+        EXPECT_TRUE(monitor.Differs({ speakers }, { mic }));
+        monitor.Seen({ speakers, headset }, { mic });
+        EXPECT_TRUE(!monitor.Differs({ headset, speakers }, { mic }));
+        EXPECT_TRUE(monitor.Differs({ speakers }, { mic }));
+        // The engine looked while the headset was gone. It counts as new until the engine looks again.
+        monitor.Seen({ speakers }, { mic });
+        EXPECT_TRUE(monitor.Differs({ speakers, headset }, { mic }));
+        EXPECT_TRUE(monitor.Differs({ speakers, headset }, { mic }));
+        monitor.Seen({ speakers, headset }, { mic });
+        EXPECT_TRUE(!monitor.Differs({ speakers, headset }, { mic }));
+        EXPECT_TRUE(monitor.Differs({ speakers, headset }, {}));
+        EXPECT_TRUE(monitor.Differs({ speakers, headset }, { device("Mic", 4) }));
     }
 
     void TestLanKeyOnTheWire() {
@@ -1690,17 +1834,6 @@ namespace {
     // -------------------------------------------------------------------------
     // 16. Only one copy runs, and a crashed one does not block the next
     // -------------------------------------------------------------------------
-    template <class F>
-    bool WaitUntil(F done) {
-        // Generous, because only a failing test waits this long.
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
-        while (!done()) {
-            if (std::chrono::steady_clock::now() > deadline) return false;
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
-        }
-        return true;
-    }
-
     void TestInstanceLock(const char* self) {
         std::cout << "Running TestInstanceLock...\n";
         using Result = config::InstanceLock::Result;
@@ -2066,6 +2199,9 @@ int main(int argc, char** argv) {
     TestSenderReconnect();
     TestPacketSigning();
     TestLanKeyOnTheWire();
+    TestSenderClockSetBack();
+    TestChannelPositionKeys();
+    TestDeviceListMonitor();
     TestInstanceLock(argv[0]);
     TestDefaultDevices();
     TestSingleDefaultDevice();

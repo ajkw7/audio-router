@@ -22,9 +22,9 @@ fn main() {
     let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     if target_os == "windows" && target_env != "msvc" {
         panic!(
-            "AudioRouter on Windows requires the MSVC-ABI Rust toolchain (stable-x86_64-pc-windows-msvc) \
+            "AudioRouter on Windows requires the MSVC-ABI Rust toolchain (x86_64-pc-windows-msvc) \
 and MSVC + Windows SDK headers (audioclientactivationparams.h, wrl/client.h). \
-Run `rustup override set stable-x86_64-pc-windows-msvc` or `.\\setup.ps1`."
+Run `.\\setup.ps1`, which selects it."
         );
     }
     if target_os == "windows" {

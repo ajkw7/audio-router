@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -10,6 +11,7 @@
 #include <iomanip>
 #include <iterator>
 #include <sstream>
+#include <string_view>
 #include <variant>
 
 #ifdef _WIN32
@@ -473,6 +475,7 @@ namespace config {
             os << "      \"volume\": " << ch.volume << ",\n";
             os << "      \"muted\": " << (ch.muted ? "true" : "false") << ",\n";
             if (ch.sender_id != 0) os << "      \"sender_id\": " << ch.sender_id << ",\n";
+            if (ch.last_signed_us != 0) os << "      \"last_signed_us\": " << ch.last_signed_us << ",\n";
 
             os << "      \"inputs\": [";
             for (size_t j = 0; j < ch.inputs.size(); ++j) {
@@ -589,6 +592,10 @@ namespace config {
                 if (auto* vol = item.Get("volume")) ch.volume = ClampVolume(vol->AsNumber(1.0));
                 if (auto* m = item.Get("muted")) ch.muted = m->AsBool(false);
                 ch.sender_id = ReadU32(item, "sender_id");
+                if (auto* t = item.Get("last_signed_us")) {
+                    const double us = t->AsNumber(0.0);
+                    if (us > 0.0 && us < 9007199254740992.0) ch.last_signed_us = static_cast<uint64_t>(us);
+                }
 
                 if (auto* ins = item.Get("inputs"); ins && ins->IsArray()) {
                     for (const auto& ci_val : *ins->AsArray()) {
@@ -678,6 +685,35 @@ namespace config {
             }
         }
         return result;
+    }
+
+    namespace {
+        constexpr std::string_view kChannelPositionPrefix = "channel:";
+
+        // The number in "channel:3", or 0 if the key has another form.
+        uint32_t ChannelPositionNumber(const std::string& key) {
+            if (!key.starts_with(kChannelPositionPrefix)) return 0;
+            const char* begin = key.data() + kChannelPositionPrefix.size();
+            const char* end = key.data() + key.size();
+            uint32_t number = 0;
+            const auto [parsed_to, error] = std::from_chars(begin, end, number);
+            return error == std::errc() && parsed_to == end ? number : 0;
+        }
+    }
+
+    std::string PositionKeyForFile(const std::string& key, const std::vector<uint32_t>& channel_ids) {
+        const uint32_t id = ChannelPositionNumber(key);
+        if (id == 0) return key;
+        const auto it = std::find(channel_ids.begin(), channel_ids.end(), id);
+        if (it == channel_ids.end()) return "";
+        return std::string(kChannelPositionPrefix) + std::to_string(it - channel_ids.begin() + 1);
+    }
+
+    std::string PositionKeyFromFile(const std::string& key, const std::vector<uint32_t>& channel_ids) {
+        const uint32_t place = ChannelPositionNumber(key);
+        if (place == 0) return key;
+        if (place > channel_ids.size() || channel_ids[place - 1] == 0) return "";
+        return std::string(kChannelPositionPrefix) + std::to_string(channel_ids[place - 1]);
     }
 
     bool SaveConfigToFile(const std::string& path, const AppConfig& cfg) {

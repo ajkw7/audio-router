@@ -57,6 +57,20 @@ namespace audio {
         ChannelType type = ChannelType::Unknown;
     };
 
+    // Tells whether the devices differ from those that the engine last looked at. For systems that
+    // do not report it when a device comes or goes.
+    class DeviceListMonitor {
+    public:
+        void Seen(const std::vector<DeviceInfo>& playback, const std::vector<DeviceInfo>& capture);
+        bool Differs(const std::vector<DeviceInfo>& playback, const std::vector<DeviceInfo>& capture) const;
+
+    private:
+        mutable std::mutex mutex_;
+        bool seen_ = false;
+        std::vector<DeviceInfo> playback_;
+        std::vector<DeviceInfo> capture_;
+    };
+
     struct AppInfo {
         uint32_t pid = 0;
         std::string name;
@@ -264,6 +278,9 @@ namespace audio {
             bool devices_scanned = false; // an audio endpoint was added, removed or changed
         };
         DeviceChangeReport PollDeviceChanges();
+        // Makes the next PollDeviceChanges look at the devices if these differ from the ones it knows.
+        // Any thread.
+        void CompareDevices(const std::vector<DeviceInfo>& playback, const std::vector<DeviceInfo>& capture);
         void MarkTopologyDirty();
 
         // Test & diagnostics helpers
@@ -321,6 +338,7 @@ namespace audio {
         std::atomic<uint32_t> network_latency_ms_{ 30 };
         std::atomic<bool> topology_dirty_{ false };
         std::atomic<bool> endpoints_changed_{ false };
+        DeviceListMonitor device_monitor_;
 
         std::shared_ptr<NetworkServerImpl> network_server_;
         std::shared_ptr<const net::PacketKey> network_key_;

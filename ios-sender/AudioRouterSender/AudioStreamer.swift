@@ -18,7 +18,9 @@ final class AudioStreamer: NSObject, ObservableObject {
     private let connectionLock = NSLock()
     private var connection: NWConnection?
     private var packetKey: SymmetricKey? // guarded by connectionLock
-    private var lastSignedUs: UInt64 = 0
+    // Receivers refuse an earlier time, so this is also kept across launches: the clock may be set back.
+    private var signedClock = SignedClock(
+        last: (UserDefaults.standard.object(forKey: AudioStreamer.signedUntilDefault) as? NSNumber)?.uint64Value ?? 0)
     private let discovery = DiscoveryClient()
 
     // Kept across launches, so a receiver that already uses this phone reconnects by itself.
@@ -34,8 +36,12 @@ final class AudioStreamer: NSObject, ObservableObject {
     private var deviceName: String { UIDevice.current.name }
     private var seq: UInt32 = 0
     private let startTime = Date()
-    private let captureLock = NSLock() // guards converter and pendingSamples, which the tap thread uses
+    // Guards converter, pendingSamples and pacer, which the tap thread and the send timer use
+    private let captureLock = NSLock()
     private var pendingSamples: [Float] = []
+    private var pacer = PacketPacer(packetDuration: Double(WireProtocol.maxPacketFrames) / 48000)
+    private var sendTimer: DispatchSourceTimer?
+    private let sendQueue = DispatchQueue(label: "AudioRouterSender.send", qos: .userInteractive)
     private var startRequest = 0 // only the latest start may go on once the permission is known
     private var interrupted = false
     private var interruptionObserver: NSObjectProtocol?
@@ -47,6 +53,7 @@ final class AudioStreamer: NSObject, ObservableObject {
     }
 
     private static let lanKeyDefault = "lanKey"
+    private static let signedUntilDefault = "signedUntilUs"
 
     /// Signs the audio from now on, or no longer if the key is empty.
     func setLanKey(_ password: String) {
@@ -109,6 +116,8 @@ final class AudioStreamer: NSObject, ObservableObject {
         removeAudioNotifications()
         engine.inputNode.removeTap(onBus: 0)
         if engine.isRunning { engine.stop() }
+        sendTimer?.cancel()
+        sendTimer = nil
         connectionLock.lock()
         let conn = connection
         connection = nil
@@ -241,7 +250,22 @@ final class AudioStreamer: NSObject, ObservableObject {
         }
 
         try engine.start()
+        startSendTimer()
         installAudioNotifications()
+    }
+
+    private func startSendTimer() {
+        sendTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(flags: .strict, queue: sendQueue)
+        timer.schedule(deadline: .now(), repeating: .milliseconds(5), leeway: .milliseconds(1))
+        timer.setEventHandler { [weak self] in
+            guard let self = self else { return }
+            self.captureLock.lock()
+            defer { self.captureLock.unlock() }
+            self.sendDue()
+        }
+        timer.activate()
+        sendTimer = timer
     }
 
     private func installAudioNotifications() {
@@ -355,15 +379,17 @@ final class AudioStreamer: NSObject, ObservableObject {
             interleaved[2 * i] = left[i]
             interleaved[2 * i + 1] = right[i]
         }
-        appendAndFlush(interleaved)
+        pendingSamples.append(contentsOf: interleaved)
+        sendDue()
     }
 
-    private func appendAndFlush(_ samples: [Float]) {
-        pendingSamples.append(contentsOf: samples)
-
+    // Needs captureLock. The tap delivers some 100 ms at once (documented: 100 to 400 ms), which is
+    // more than receivers buffer, so the packets are spread over the time until the next delivery.
+    private func sendDue() {
         let chunkFloats = WireProtocol.maxPacketFrames * Int(channels)
+        let now = Double(DispatchTime.now().uptimeNanoseconds) / 1e9
         var offset = 0
-        while pendingSamples.count - offset >= chunkFloats {
+        for _ in 0..<pacer.due(now: now, queued: pendingSamples.count / chunkFloats) {
             sendChunk(from: pendingSamples, offset: offset, frameCount: WireProtocol.maxPacketFrames)
             offset += chunkFloats
         }
@@ -381,9 +407,10 @@ final class AudioStreamer: NSObject, ObservableObject {
 
         var micros = UInt64(Date().timeIntervalSince(startTime) * 1_000_000)
         if key != nil {
-            // Receivers refuse a time that they have seen, so two packets never have the same.
-            micros = max(lastSignedUs + 1, UInt64(Date().timeIntervalSince1970 * 1_000_000))
-            lastSignedUs = micros
+            micros = signedClock.next(now: UInt64(Date().timeIntervalSince1970 * 1_000_000))
+            if let until = signedClock.takeValueToSave() {
+                UserDefaults.standard.set(NSNumber(value: until), forKey: Self.signedUntilDefault)
+            }
         }
         let packet = WireProtocol.buildAudioPacket(
             deviceId: deviceId, deviceName: deviceName, seq: seq, timestampUs: micros,

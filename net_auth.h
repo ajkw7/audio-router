@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -179,6 +180,36 @@ namespace net {
 
     private:
         uint64_t last_us_ = 0;
+    };
+
+    // The time to sign the next packet with. Later than `last_us`, also when the clock was set back
+    // since, but not so far ahead of the clock that receivers would refuse it for that.
+    inline uint64_t NextSignedTime(uint64_t last_us, uint64_t now_us) {
+        if (last_us > now_us && last_us - now_us >= ReplayGuard::kMaxClockDifferenceUs) return now_us;
+        return std::max(last_us + 1, now_us);
+    }
+
+    // Tells a sender whose packets are all old, because its clock was set back, from single packets
+    // that are late or doubled.
+    class OldPacketRun {
+    public:
+        using TimePoint = std::chrono::steady_clock::time_point;
+        static constexpr auto kReportAfter = std::chrono::seconds(3);
+        static constexpr auto kMaxPause = std::chrono::seconds(1);
+
+        // Call for each old packet. Returns true if there has been nothing else for a while.
+        bool AddOld(TimePoint now) {
+            if (!running_ || now - last_ > kMaxPause) first_ = now;
+            running_ = true;
+            last_ = now;
+            return now - first_ >= kReportAfter;
+        }
+        void AddFresh() { running_ = false; }
+
+    private:
+        bool running_ = false;
+        TimePoint first_{};
+        TimePoint last_{};
     };
 
 }

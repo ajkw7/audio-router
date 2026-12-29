@@ -55,18 +55,23 @@ Step "Checking Rust toolchain"
 if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
     Fail "cargo not found on PATH. Install Rust via https://rustup.rs and re-run."
 }
+# The version comes from rust-toolchain.toml, because an override would hide that file.
+$channel = Select-String -Path (Join-Path $RepoRoot "rust-toolchain.toml") -Pattern '^channel = "([^"]+)"' |
+    ForEach-Object { $_.Matches[0].Groups[1].Value }
+if (-not $channel) { Fail "rust-toolchain.toml has no channel" }
+$msvcToolchain = "$channel-x86_64-pc-windows-msvc"
 $rustupToolchains = & rustup toolchain list 2>$null
-$hasMsvcToolchain = $rustupToolchains | Where-Object { $_ -match "^stable-x86_64-pc-windows-msvc" }
+$hasMsvcToolchain = $rustupToolchains | Where-Object { $_ -match "^$([regex]::Escape($msvcToolchain))" }
 if (-not $hasMsvcToolchain) {
     Step "Installing the MSVC-ABI Rust toolchain"
-    & rustup toolchain install stable-x86_64-pc-windows-msvc
+    & rustup toolchain install $msvcToolchain --component rustfmt --component clippy
     if ($LASTEXITCODE -ne 0) { Fail "rustup toolchain install failed" }
 }
 $activeToolchain = (& rustup show active-toolchain 2>$null)
 if ($activeToolchain -notmatch "pc-windows-msvc") {
     Step "Active Rust toolchain isn't MSVC-ABI - setting a directory-scoped override"
     Push-Location $RepoRoot
-    & rustup override set stable-x86_64-pc-windows-msvc
+    & rustup override set $msvcToolchain
     Pop-Location
     if ($LASTEXITCODE -ne 0) { Fail "rustup override set failed" }
 }

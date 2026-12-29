@@ -625,6 +625,33 @@ namespace audio {
         return result;
     }
 
+    namespace {
+        // The order says nothing: some systems list the default device first.
+        bool SameDevices(const std::vector<DeviceInfo>& a, const std::vector<DeviceInfo>& b) {
+            return std::is_permutation(a.begin(), a.end(), b.begin(), b.end(),
+                [](const DeviceInfo& x, const DeviceInfo& y) {
+                    return x.name == y.name && std::memcmp(&x.id, &y.id, sizeof(x.id)) == 0;
+                });
+        }
+    }
+
+    void DeviceListMonitor::Seen(const std::vector<DeviceInfo>& playback, const std::vector<DeviceInfo>& capture) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        seen_ = true;
+        playback_ = playback;
+        capture_ = capture;
+    }
+
+    bool DeviceListMonitor::Differs(const std::vector<DeviceInfo>& playback,
+        const std::vector<DeviceInfo>& capture) const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return !seen_ || !SameDevices(playback_, playback) || !SameDevices(capture_, capture);
+    }
+
+    void AudioEngine::CompareDevices(const std::vector<DeviceInfo>& playback, const std::vector<DeviceInfo>& capture) {
+        if (device_monitor_.Differs(playback, capture)) endpoints_changed_.store(true, std::memory_order_release);
+    }
+
     AudioEngine::DeviceChangeReport AudioEngine::PollDeviceChanges() {
         DeviceChangeReport report;
         bool need_device_scan = endpoints_changed_.exchange(false, std::memory_order_acq_rel) ||
@@ -667,6 +694,7 @@ namespace audio {
 
         auto playback_devs = EnumeratePlaybackDevices();
         auto capture_devs = EnumerateCaptureDevices();
+        device_monitor_.Seen(playback_devs, capture_devs);
 
         std::vector<std::shared_ptr<Output>> cur_outputs;
         std::vector<std::shared_ptr<InputSource>> cur_inputs;

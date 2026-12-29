@@ -22,6 +22,10 @@ namespace net {
         bool StartExternal(const std::string& display_name, const std::string& receiver_override = "",
             uint32_t device_id = 0);
         static uint32_t NewDeviceId();
+        // The time (microseconds since 1970) that the last packet of a device_id was signed with, or 0.
+        // Receivers refuse earlier ones, so restore it after a restart: the clock may have been set back.
+        static uint64_t LastSignedUs(uint32_t device_id);
+        static void RestoreLastSignedUs(uint32_t device_id, uint64_t us);
         // Signs all packets from now on, or none if empty.
         void SetKey(std::shared_ptr<const PacketKey> key);
 

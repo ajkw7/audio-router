@@ -290,7 +290,13 @@ bool AudioBackend::channel_has_vcable_and_app_overlap(uint32_t channel_id) {
 }
 
 audio::SourceScan AudioBackend::scan_sources() {
-    return { engine_.EnumerateCaptureDevices(), engine_.EnumerateRunningApps(), engine_.VirtualCableInstalled() };
+    audio::SourceScan scan{ engine_.EnumerateCaptureDevices(), engine_.EnumerateRunningApps(),
+        engine_.VirtualCableInstalled() };
+#ifndef _WIN32
+    // Windows reports changes by itself
+    engine_.CompareDevices(engine_.EnumeratePlaybackDevices(), scan.capture_devices);
+#endif
+    return scan;
 }
 
 void AudioBackend::refresh_sources_cache() {
@@ -421,14 +427,6 @@ InitResult AudioBackend::init() {
         if (cfg.view_mode == "graph" || cfg.view_mode == "cards") {
             restored_view_mode = cfg.view_mode;
         }
-        for (const auto& [key, pos] : cfg.graph_positions) {
-            GraphPosition gp{};
-            gp.key = rust::String::lossy(key);
-            gp.x = pos.x;
-            gp.y = pos.y;
-            res.graph_positions.push_back(std::move(gp));
-        }
-
         pending_routes_.outputs = cfg.outputs;
         pending_routes_.inputs = cfg.inputs;
 
@@ -443,7 +441,10 @@ InitResult AudioBackend::init() {
 
             pending_routes_.channels[cid] = { sc.inputs, sc.outputs };
 
-            if (sc.sender_id != 0) channel_sender_ids_[cid] = sc.sender_id;
+            if (sc.sender_id != 0) {
+                channel_sender_ids_[cid] = sc.sender_id;
+                net::NetworkSender::RestoreLastSignedUs(sc.sender_id, sc.last_signed_us);
+            }
             if (sc.sender_id == 0 && !sc.streams.empty()) {
                 sc.sender_id = sender_id_for_channel(cid);
                 new_sender_ids = true;
@@ -466,6 +467,15 @@ InitResult AudioBackend::init() {
                 }
             }
             refresh_channel_tap(cid);
+        }
+        for (const auto& [key, pos] : cfg.graph_positions) {
+            const std::string current_key = config::PositionKeyFromFile(key, channel_ids);
+            if (current_key.empty()) continue;
+            GraphPosition gp{};
+            gp.key = rust::String::lossy(current_key);
+            gp.x = pos.x;
+            gp.y = pos.y;
+            res.graph_positions.push_back(std::move(gp));
         }
         attach_pending_routes(true);
         // Receivers must see the same ids next time, even if nothing else is changed in this run.
@@ -1386,6 +1396,10 @@ void AudioBackend::save_config(rust::Str view_mode, rust::Slice<const GraphPosit
         channel_ids.push_back(ch.id);
         if (auto it = channel_sender_ids_.find(ch.id); it != channel_sender_ids_.end()) {
             sc.sender_id = it->second;
+            // Streams go on for a moment after the last save.
+            constexpr uint64_t kMarginUs = 5'000'000;
+            const uint64_t last_signed = net::NetworkSender::LastSignedUs(sc.sender_id);
+            if (last_signed != 0) sc.last_signed_us = last_signed + kMarginUs;
         }
         sc.name = ch.name;
         sc.volume = ch.volume;
@@ -1431,7 +1445,8 @@ void AudioBackend::save_config(rust::Str view_mode, rust::Slice<const GraphPosit
     pending_routes_.MergeInto(&cfg, channel_ids);
 
     for (const auto& gp : graph_positions) {
-        cfg.graph_positions[ToStdString(gp.key)] = { gp.x, gp.y };
+        const std::string key = config::PositionKeyForFile(ToStdString(gp.key), channel_ids);
+        if (!key.empty()) cfg.graph_positions[key] = { gp.x, gp.y };
     }
 
     if (!config::SaveConfigToFile(config::DefaultConfigPath(), cfg)) {

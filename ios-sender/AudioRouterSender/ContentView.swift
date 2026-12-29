@@ -26,6 +26,7 @@ struct WebViewContainer: UIViewRepresentable {
         config.userContentController = contentController
 
         let webView = WKWebView(frame: .zero, configuration: config)
+        webView.navigationDelegate = context.coordinator
         webView.isOpaque = false
         webView.backgroundColor = UIColor(red: 0x16 / 255, green: 0x15 / 255, blue: 0x1C / 255, alpha: 1)
         context.coordinator.webView = webView
@@ -40,7 +41,7 @@ struct WebViewContainer: UIViewRepresentable {
         context.coordinator.pushState()
     }
 
-    final class Coordinator: NSObject, WKScriptMessageHandler {
+    final class Coordinator: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         let streamer: AudioStreamer
         weak var webView: WKWebView?
         private var cancellable: AnyCancellable?
@@ -51,6 +52,11 @@ struct WebViewContainer: UIViewRepresentable {
             cancellable = streamer.$state
                 .combineLatest(streamer.$statusMessage, streamer.$receiverName)
                 .sink { [weak self] _ in self?.pushState() }
+        }
+
+        // Before this the page has no updateStatus, and anything pushed to it is lost.
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            pushState()
         }
 
         func pushState() {

@@ -263,7 +263,7 @@ namespace audio {
             }
         }
 #else
-        (void)endpoints_changed;
+        (void)endpoints_changed; // set by CompareDevices
 #endif
         return w;
     }
